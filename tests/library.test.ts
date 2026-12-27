@@ -86,6 +86,10 @@ function useLibrary(
     throw new Error("Unexpected mocked library endpoint");
   });
 }
+function likedSongPages() {
+  return fetch.mock.calls.filter(([url]) => String(url).includes("/me/tracks"))
+    .length;
+}
 function artistCalls() {
   return fetch.mock.calls.filter(([url]) => String(url).includes("/artists/"));
 }
@@ -156,7 +160,7 @@ describe("Library sync", () => {
       artists_cached: 0,
       total_tracks: 6,
     });
-    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(likedSongPages()).toBe(1);
     expect((await call("get_library")).data).toMatchObject({ total: 6 });
   });
 
@@ -177,7 +181,7 @@ describe("Library sync", () => {
       tracks_added: 1,
       total_tracks: 3,
     });
-    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(likedSongPages()).toBe(2);
     expect(text((await call("get_library")).response)).toContain(
       sameTime.track.uri,
     );

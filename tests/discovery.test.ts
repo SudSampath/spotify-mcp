@@ -83,6 +83,7 @@ async function seed(songsEach = 2) {
       "synthetic",
     );
     cache.finishSync(new Date().toISOString(), null, "synthetic");
+    cache.savePlaylists([], new Date().toISOString());
   } finally {
     cache.close();
   }

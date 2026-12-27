@@ -4,7 +4,7 @@ export interface PreviewTrack {
   uri: string;
   name: string;
   artists: string[];
-  source: "library" | "catalog";
+  source: "library" | "playlist" | "catalog";
 }
 
 export interface PlaylistPreview {

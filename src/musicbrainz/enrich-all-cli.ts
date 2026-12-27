@@ -5,7 +5,7 @@ import { MusicBrainzClient, MusicBrainzError } from "./client.js";
 import { tagLibraryArtists } from "./enrichment.js";
 
 const USAGE =
-  "Usage: pnpm enrich:all [--status] [--data-dir PATH]\nTags every Liked Songs artist from MusicBrainz, at most one request per second. Finished batches are saved; rerun to resume. Ctrl-C stops safely. --status reads local coverage without network access.\nRequests identify this project by its repository URL; set MUSICBRAINZ_CONTACT to use another URL or email.";
+  "Usage: pnpm enrich:all [--status] [--data-dir PATH]\nTags every artist in your saved Liked Songs and playlists from MusicBrainz, at most one request per second. Finished batches are saved; rerun to resume. Ctrl-C stops safely. --status reads local coverage without network access.\nRequests identify this project by its repository URL; set MUSICBRAINZ_CONTACT to use another URL or email.";
 const print = (value: unknown) => console.log(JSON.stringify(value));
 
 async function main(): Promise<void> {

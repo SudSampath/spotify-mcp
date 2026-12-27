@@ -51,7 +51,7 @@ describe("build_playlist prompt", () => {
     expect(text).toContain("late-night jazz-funk");
     expect(text).toContain("Herbie Hancock – Chameleon; Vulfpeck – Dean Town");
     expect(text).toContain("40 tracks");
-    expect(text).toContain("Mix my Liked Songs and Spotify catalog");
+    expect(text).toContain("Mix songs from my Liked Songs and playlists");
     expect(text).toContain("Show me the full preview");
     expect(text).toContain(
       "Never call commit_playlist without my explicit approval",
@@ -62,7 +62,7 @@ describe("build_playlist prompt", () => {
     const text = await render({ description: "ambient" });
     expect(text).toContain("Example tracks: none given");
     expect(text).toContain("25 tracks");
-    expect(text).toContain("Use my Liked Songs first");
+    expect(text).toContain("Use my Liked Songs and playlists first");
   });
 
   it("Given an unknown source, then the prompt is rejected", async () => {

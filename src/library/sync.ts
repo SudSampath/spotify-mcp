@@ -181,17 +181,20 @@ export class LibraryService {
   async getLibrary(filters: LibraryFilters) {
     const cache = await this.openCache();
     try {
+      cache.requirePlaylists(filters.in_playlists ?? []);
       const state = cache.state();
       if (!state)
         return {
           status: "needs_sync" as const,
-          message: "Run sync_library first to cache your Liked Songs.",
+          message:
+            "Run sync_library first to save your Liked Songs and playlists.",
         };
       return {
         status: "ready" as const,
         last_synced_at: state.completedAt,
         genre_coverage: cache.genreCoverage(),
         tag_coverage: cache.tagCoverage(),
+        playlists: cache.playlistCoverage(),
         ...cache.query(filters),
       };
     } finally {

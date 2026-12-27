@@ -5,7 +5,7 @@ import {
   LoginRequiredError,
   SpotifyConfigError,
 } from "../auth/errors.js";
-import { LibraryCache } from "../library/cache.js";
+import { type CachedPlaylist, LibraryCache } from "../library/cache.js";
 import { trackIdentity } from "../spotify/catalog.js";
 import { SpotifyApiError, type SpotifyClient } from "../spotify/client.js";
 import type {
@@ -27,6 +27,7 @@ const playlistSchema = z.object({
   collaborative: z.boolean().default(false),
   public: z.boolean().nullable().optional(),
   description: z.string().nullable().optional(),
+  snapshot_id: z.string().nullish(),
   items: countSchema.optional(),
   tracks: countSchema.optional(),
 });
@@ -38,13 +39,21 @@ const trackSchema = z.object({
   is_playable: z.boolean().optional(),
 });
 const playlistItemSchema = z.object({
+  added_at: z.iso.datetime({ offset: true }).nullish().catch(null),
   is_local: z.boolean().optional(),
   item: z.object({
     type: z.literal("track"),
     uri: z.string().regex(uriPattern),
     name: z.string(),
-    artists: z.array(z.object({ name: z.string() })).min(1),
-    album: z.object({ release_date: z.string().nullish() }).optional(),
+    artists: z
+      .array(z.object({ id: z.string().nullish(), name: z.string() }))
+      .min(1),
+    album: z
+      .object({
+        name: z.string().nullish(),
+        release_date: z.string().nullish(),
+      })
+      .optional(),
   }),
 });
 const itemPageSchema = z.object({
@@ -54,16 +63,27 @@ const itemPageSchema = z.object({
 });
 const ITEM_PAGE = 100;
 const ITEM_FIELDS =
-  "total,next,items(is_local,item(type,uri,name,artists(name),album(release_date)))";
-const UNREADABLE =
-  "Spotify only allows reading songs in playlists you own or collaborate on. This isn't one of them.";
+  "total,next,items(added_at,is_local,item(type,uri,name,artists(id,name),album(name,release_date)))";
+class PlaylistUnreadableError extends Error {
+  constructor() {
+    super(
+      "Spotify only allows reading songs in playlists you own or collaborate on. This isn't one of them.",
+    );
+  }
+}
 
 export interface PlaylistTrack {
   uri: string;
   name: string;
   artists: string[];
+  artist_ids: (string | null)[];
+  album: string;
   year: number | null;
+  added_at: string | null;
 }
+
+/** Enough to keep a first sync quick without crowding Spotify's rate limit. */
+const PLAYLIST_READERS = 3;
 
 const playlistUrl = (id: string) => `https://open.spotify.com/playlist/${id}`;
 type Options = {
@@ -196,7 +216,7 @@ export class PlaylistService {
       await this.client.request(`/playlists/${id}`, { signal }),
     );
     if (playlist.owner.id !== account && !playlist.collaborative)
-      throw new Error(UNREADABLE);
+      throw new PlaylistUnreadableError();
     return playlist;
   }
 
@@ -214,7 +234,7 @@ export class PlaylistService {
       );
     } catch (error) {
       if (error instanceof SpotifyApiError && error.status === 403)
-        throw new Error(UNREADABLE);
+        throw new PlaylistUnreadableError();
       throw error;
     }
     const page = itemPageSchema.parse(body);
@@ -229,7 +249,10 @@ export class PlaylistService {
           uri,
           name,
           artists: artists.map((artist) => artist.name),
+          artist_ids: artists.map((artist) => artist.id ?? null),
+          album: album?.name ?? "",
           year: year ? Number(year) : null,
+          added_at: parsed.data.added_at ?? null,
         },
       ];
     });
@@ -272,6 +295,91 @@ export class PlaylistService {
   async allTracks(id: string, signal?: AbortSignal) {
     const { name } = await this.readable(id, signal);
     return { name, tracks: await this.contents(id, signal) };
+  }
+
+  /**
+   * Saves the songs in every playlist the user can read. Everything is read
+   * before anything is saved, so a failed sync keeps the previous data.
+   */
+  async sync(options: Options = {}) {
+    const cache = await this.openCache();
+    const owner = randomUUID();
+    let acquired = false;
+    try {
+      cache.acquireSync(owner);
+      acquired = true;
+      const account = await this.account(options.signal);
+      const listed = (
+        await this.client.getAll<unknown>("/me/playlists?limit=50")
+      ).flatMap((value) => {
+        const parsed = playlistSchema.safeParse(value);
+        return parsed.success ? [parsed.data] : [];
+      });
+      const known = cache.playlistSnapshots();
+      const saved = new Map<string, CachedPlaylist>();
+      const queue: CachedPlaylist[] = [];
+      for (const item of listed) {
+        const snapshot = item.snapshot_id ?? null;
+        const playlist: CachedPlaylist = {
+          id: item.id,
+          name: item.name,
+          snapshot,
+          readable: item.owner.id === account || item.collaborative,
+          tracks: null,
+        };
+        saved.set(item.id, playlist);
+        const unchanged = snapshot !== null && known.get(item.id) === snapshot;
+        if (playlist.readable && !unchanged) queue.push(playlist);
+      }
+      const updated = queue.length;
+      let done = 0;
+      const read = async () => {
+        for (let next = queue.shift(); next; next = queue.shift()) {
+          options.signal?.throwIfAborted();
+          try {
+            const tracks = await this.contents(next.id, options.signal);
+            next.tracks = tracks.flatMap((track) => {
+              const artists = track.artists.flatMap((name, index) => {
+                const id = track.artist_ids[index];
+                return id ? [{ id, name }] : [];
+              });
+              return artists.length
+                ? [
+                    {
+                      uri: track.uri,
+                      id: track.uri.split(":")[2] ?? "",
+                      title: track.name,
+                      album: track.album,
+                      year: track.year,
+                      addedAt: new Date(track.added_at ?? 0).toISOString(),
+                      artists,
+                    },
+                  ]
+                : [];
+            });
+          } catch (error) {
+            if (!(error instanceof PlaylistUnreadableError)) throw error;
+            next.readable = false;
+          }
+          await options.onProgress?.(++done, updated);
+        }
+      };
+      await Promise.all(Array.from({ length: PLAYLIST_READERS }, read));
+      options.signal?.throwIfAborted();
+      const playlists = [...saved.values()];
+      cache.savePlaylists(playlists, new Date(this.now()).toISOString());
+      return {
+        status: "complete" as const,
+        updated,
+        ...cache.playlistCoverage(),
+        not_readable_names: playlists
+          .filter((playlist) => !playlist.readable)
+          .map((playlist) => playlist.name),
+      };
+    } finally {
+      if (acquired) cache.releaseSync(owner);
+      cache.close();
+    }
   }
 
   private async contents(id: string, signal?: AbortSignal) {
@@ -337,7 +445,7 @@ export class PlaylistService {
             uri,
             name: local.name,
             artists: local.artists,
-            source: "library",
+            source: local.liked ? "library" : "playlist",
           });
         else {
           try {

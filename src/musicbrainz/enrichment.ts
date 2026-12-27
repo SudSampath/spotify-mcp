@@ -41,6 +41,7 @@ export async function tagLibraryArtists(
       };
     cache.acquireSync(owner);
     acquired = true;
+    cache.linkKnownArtistTags();
     const artists = cache.enrichmentArtists();
     const due = artists.filter(
       (artist) => !cache.readTagLookup(cacheKey(artist.id), now()),

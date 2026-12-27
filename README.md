@@ -163,12 +163,12 @@ that the library should be filtered and paged, never read whole.
 
 The `build_playlist` prompt starts the same flow from arguments:
 
-| Argument         | Meaning                                                                                                            |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------ |
-| `description`    | Required. The vibe or genre.                                                                                       |
-| `example_tracks` | Optional. `Artist – Title` entries separated by semicolons.                                                        |
-| `length`         | Optional. Defaults to 25 tracks.                                                                                   |
-| `source`         | Optional. `library-first` (default) fills from Liked Songs, then the catalog. `catalog-allowed` mixes both freely. |
+| Argument         | Meaning                                                                                                                          |
+| ---------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `description`    | Required. The vibe or genre.                                                                                                     |
+| `example_tracks` | Optional. `Artist – Title` entries separated by semicolons.                                                                      |
+| `length`         | Optional. Defaults to 25 tracks.                                                                                                 |
+| `source`         | Optional. `library-first` (default) fills from Liked Songs and playlists, then the catalog. `catalog-allowed` mixes both freely. |
 
 Claude Code lists MCP prompts as slash commands. Codex reads server instructions but
 does not surface MCP prompts (checked 2026-12-26,
@@ -176,12 +176,12 @@ does not surface MCP prompts (checked 2026-12-26,
 instructions describe the whole flow on their own, with the essentials in the first
 512 characters.
 
-## Liked Songs cache
+## Saved songs: Liked Songs and playlists
 
-| Tool                                                                         | Behavior                                                                                                                                                                  |
-| ---------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `sync_library({full?})`                                                      | Read Liked Songs and cache metadata locally. Incremental by default after the initial complete sync; `full: true` reconciles the entire cache and removes unliked tracks. |
-| `get_library({genre?, artist?, tag?, year?, added_after?, limit?, offset?})` | Read compact track lines from the local cache without calling Spotify.                                                                                                    |
+| Tool                                                                                                 | Behavior                                                                                                                                                                             |
+| ---------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `sync_library({full?})`                                                                              | Save Liked Songs and the songs in your own and collaborative playlists. Incremental by default after the first sync; `full: true` re-reads all Liked Songs and removes unliked ones. |
+| `get_library({genre?, artist?, tag?, year?, added_after?, source?, in_playlists?, limit?, offset?})` | Search saved songs and read compact lines without calling Spotify.                                                                                                                   |
 
 The database is `~/.config/spotify-mcp/library.sqlite`, with mode `0600` inside the
 private config directory. Tracks retain URI, title, artists, album, release year,
@@ -199,7 +199,8 @@ literal substrings; `year` is the album release year. `added_after` accepts an I
 date or timestamp and excludes tracks added exactly at the boundary. Results are
 ordered by date added descending, then URI, with default `limit=50`, maximum 100,
 and default `offset=0`. The response includes a matching total and one line per
-track: `artist – title – year – genres – uri`. Long display fields are clipped;
+track: `artist – title – year – genres – tags – playlists – uri`, leaving out tags and
+playlists when there are none. Long display fields are clipped;
 the URI is retained in full and the stored metadata is unchanged. Before the first
 completed sync, the tool asks you to run `sync_library`.
 
@@ -208,6 +209,19 @@ artist-genre lookups are available. It honors Spotify rate limits and sends MCP
 progress notifications when the client requests them. Allow a sufficiently long
 tool timeout in your MCP host. Null/unavailable and local-only tracks without
 usable Spotify metadata are skipped and counted.
+
+### Playlists
+
+`sync_library` also saves the songs in every playlist you own or collaborate on, so
+`get_library` and `discover_tracks` search them together with Liked Songs. A song in several
+places appears once, with its playlists named and `(not liked)` when it isn't in Liked Songs.
+Set `source` to `liked` or `playlists`, or pass playlist IDs in `in_playlists`, to narrow a
+search.
+
+Later syncs read only playlists that changed. If playlists can't be read, Liked Songs still
+sync and the previously saved playlist songs are kept. Spotify doesn't allow reading playlists
+you only follow, so the sync result names them. After a sync adds artists, run
+`pnpm enrich:all` to tag the new ones.
 
 ### Genre coverage
 
@@ -256,8 +270,9 @@ since 2026-12-01. Tags cached from it are removed when the library opens, and
 
 ## Track discovery
 
-`discover_tracks({tags?, seeds?, playlist_id?, limit?})` finds Liked Songs that fit up to
-five tags and up to five example tracks. Supply at least one of either. The limit
+`discover_tracks({tags?, seeds?, playlist_id?, source?, in_playlists?, limit?})` finds saved
+songs that fit up to five tags and up to five examples. Supply at least one of either. An
+example is an artist, with or without a title. The limit
 defaults to 20, maximum 50. For example:
 
 ```json

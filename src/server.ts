@@ -32,7 +32,7 @@ export function createServer(
   registerPlaybackTools(server, client);
   registerPlaylistTools(server, playlists);
   registerCatalogTools(server, client);
-  registerLibraryTools(server, client, openLibraryCache);
+  registerLibraryTools(server, client, openLibraryCache, playlists);
   registerDiscoveryTools(server, discovery);
   registerBuildPlaylistPrompt(server);
   return server;

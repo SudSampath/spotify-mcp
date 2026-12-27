@@ -1,6 +1,7 @@
 import {
   type ArtistProfile,
   LibraryCache,
+  type LibrarySource,
   type LibraryTrack,
 } from "../library/cache.js";
 import { normalizeTag } from "../library/tags.js";
@@ -29,6 +30,8 @@ export interface DiscoveryInput {
   tags: string[];
   seeds: TrackInput[];
   playlist_id?: string | undefined;
+  source?: LibrarySource | undefined;
+  in_playlists?: string[] | undefined;
   limit: number;
   signal?: AbortSignal | undefined;
 }
@@ -191,10 +194,15 @@ export class DiscoveryService {
       : input.seeds;
     const cache = await this.openCache();
     try {
+      cache.requirePlaylists(input.in_playlists ?? []);
       const warnings: string[] = [];
       const synced = cache.state();
       if (!synced)
         warnings.push("Run sync_library to enable library matching.");
+      else if (!cache.playlistCoverage())
+        warnings.push(
+          "Playlists are not saved yet, so only Liked Songs were searched. Run sync_library to include them.",
+        );
       const tags = [
         ...new Map(input.tags.map((tag) => [normalizeTag(tag), tag])).values(),
       ];
@@ -211,7 +219,8 @@ export class DiscoveryService {
         if (!artist)
           warnings.push(`No style data was found for ${seed.artist}.`);
         return {
-          ...seed,
+          artist: seed.artist,
+          ...(seed.title ? { title: seed.title } : {}),
           artist_found_in: artist?.found_in ?? null,
           artist_tags: artist ? topTags(artist.tags, 5) : [],
         };
@@ -255,8 +264,19 @@ export class DiscoveryService {
         results.push(suggestion(track, tags, reason));
         return true;
       };
-      const filter = { tags, offset: 0 };
-      if (artists.size) {
+      const filter = {
+        tags,
+        offset: 0,
+        source: input.source,
+        in_playlists: input.in_playlists,
+      };
+      // Named artists count as examples even when they have no style data.
+      const seedNames = new Set(
+        examples.map((seed) => normalizeName(seed.artist)),
+      );
+      const isNamed = (profile: ArtistProfile) =>
+        seedNames.has(normalizeName(profile.name));
+      if (artists.size || profiles.some(isNamed)) {
         const seedMbids = new Set(
           [...artists.values()].map((artist) => artist.mbid),
         );
@@ -264,12 +284,15 @@ export class DiscoveryService {
           .map((profile) => {
             const own = weights(profile.tags);
             const shared = Math.max(
+              0,
               ...[...artists.values()].map((seed) => overlap(seed.tags, own)),
             );
             const listening = profile.mbid
               ? (similar.get(profile.mbid)?.score ?? 0)
               : 0;
-            const isSeed = profile.mbid !== null && seedMbids.has(profile.mbid);
+            const isSeed =
+              isNamed(profile) ||
+              (profile.mbid !== null && seedMbids.has(profile.mbid));
             return { profile, shared, listening, isSeed };
           })
           .filter(
@@ -381,7 +404,8 @@ function suggestion(track: LibraryTrack, tags: string[], reason: object) {
     title: track.title,
     artists: track.artists.map((artist) => artist.name),
     year: track.year,
-    source: "library" as const,
+    source: track.liked ? ("library" as const) : ("playlist" as const),
+    playlists: track.playlists,
     tags: (matching.length ? matching : track.tags).slice(0, 4).map((tag) => ({
       name: tag.name,
       source: tag.source,

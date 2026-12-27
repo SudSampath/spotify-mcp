@@ -23,6 +23,18 @@ export interface CachedTrack {
 export interface LibraryTrack extends CachedTrack {
   genres: string[];
   tags: TagEvidence[];
+  liked: boolean;
+  /** Names of the saved playlists that contain this song. */
+  playlists: string[];
+}
+export type LibrarySource = "all" | "liked" | "playlists";
+/** A playlist to save. Null tracks keep the songs already saved for it. */
+export interface CachedPlaylist {
+  id: string;
+  name: string;
+  snapshot: string | null;
+  readable: boolean;
+  tracks: CachedTrack[] | null;
 }
 export interface ArtistProfile {
   id: string;
@@ -41,6 +53,8 @@ export interface LibraryFilters {
   artist_id?: string | undefined;
   tag?: string | undefined;
   tags?: string[] | undefined;
+  source?: LibrarySource | undefined;
+  in_playlists?: string[] | undefined;
 }
 
 function processAlive(pid: number): boolean {
@@ -106,6 +120,19 @@ export class LibraryCache {
           artist_id TEXT PRIMARY KEY REFERENCES artists(id) ON DELETE CASCADE,
           lookup_key TEXT NOT NULL REFERENCES lastfm_lookups(cache_key)
         );
+        CREATE TABLE IF NOT EXISTS playlists (
+          id TEXT PRIMARY KEY, name TEXT NOT NULL, snapshot TEXT,
+          readable INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS playlist_sync (
+          id INTEGER PRIMARY KEY CHECK (id = 1), completed_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS playlist_tracks (
+          playlist_id TEXT NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+          track_uri TEXT NOT NULL REFERENCES tracks(uri) ON DELETE CASCADE,
+          position INTEGER NOT NULL, PRIMARY KEY (playlist_id, track_uri)
+        );
+        CREATE INDEX IF NOT EXISTS track_playlists ON playlist_tracks(track_uri);
       `);
       database.exec("BEGIN IMMEDIATE");
       try {
@@ -115,6 +142,16 @@ export class LibraryCache {
         if (!columns.some((column) => column.name === "allow_stale"))
           database.exec(
             "ALTER TABLE lastfm_lookups ADD COLUMN allow_stale INTEGER NOT NULL DEFAULT 0",
+          );
+        // Songs saved before playlists were supported all came from Liked Songs.
+        if (
+          !database
+            .prepare("PRAGMA table_info(tracks)")
+            .all()
+            .some((column) => column.name === "liked")
+        )
+          database.exec(
+            "ALTER TABLE tracks ADD COLUMN liked INTEGER NOT NULL DEFAULT 1",
           );
         // Discard caches from the retired Last.fm source.
         database.exec(`
@@ -194,10 +231,12 @@ export class LibraryCache {
       : null;
   }
 
+  /** Whether a song is in Liked Songs. */
   hasTrack(uri: string): boolean {
     return (
-      this.database.prepare("SELECT 1 FROM tracks WHERE uri = ?").get(uri) !==
-      undefined
+      this.database
+        .prepare("SELECT 1 FROM tracks WHERE uri = ? AND liked = 1")
+        .get(uri) !== undefined
     );
   }
 
@@ -255,7 +294,7 @@ export class LibraryCache {
         this.database.prepare(`INSERT INTO tracks (uri, spotify_id, title, album, year, added_at, full_run)
         VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(uri) DO UPDATE SET
         spotify_id = excluded.spotify_id, title = excluded.title, album = excluded.album,
-        year = excluded.year, added_at = excluded.added_at, full_run = COALESCE(excluded.full_run, tracks.full_run)`);
+        year = excluded.year, added_at = excluded.added_at, liked = 1, full_run = COALESCE(excluded.full_run, tracks.full_run)`);
       const removeArtists = this.database.prepare(
         "DELETE FROM track_artists WHERE track_uri = ?",
       );
@@ -294,10 +333,11 @@ export class LibraryCache {
           : Number(
               this.database
                 .prepare(
-                  "DELETE FROM tracks WHERE full_run IS NULL OR full_run <> ?",
+                  "UPDATE tracks SET liked = 0 WHERE liked = 1 AND (full_run IS NULL OR full_run <> ?)",
                 )
                 .run(fullRun).changes,
             );
+      this.removeUnusedTracks();
       this.database
         .prepare(`INSERT INTO sync_state (id, completed_at, latest_added_at) VALUES (1, ?, ?)
         ON CONFLICT(id) DO UPDATE SET completed_at = excluded.completed_at, latest_added_at = excluded.latest_added_at`)
@@ -306,10 +346,123 @@ export class LibraryCache {
     });
   }
 
+  private removeUnusedTracks(): void {
+    this.database.exec(`DELETE FROM tracks WHERE liked = 0 AND NOT EXISTS (
+      SELECT 1 FROM playlist_tracks p WHERE p.track_uri = tracks.uri)`);
+  }
+
+  /** Snapshots of saved playlists, used to skip ones that haven't changed. */
+  playlistSnapshots(): Map<string, string | null> {
+    return new Map(
+      this.database
+        .prepare("SELECT id, snapshot FROM playlists WHERE readable = 1")
+        .all()
+        .map((row) => [
+          String(row.id),
+          row.snapshot === null ? null : String(row.snapshot),
+        ]),
+    );
+  }
+
+  /** Replaces every saved playlist in one step, so a failure changes nothing. */
+  savePlaylists(playlists: CachedPlaylist[], syncedAt: string): void {
+    this.transaction(() => {
+      const ids = JSON.stringify(playlists.map((playlist) => playlist.id));
+      this.database
+        .prepare(
+          "DELETE FROM playlists WHERE id NOT IN (SELECT value FROM json_each(?))",
+        )
+        .run(ids);
+      const savePlaylist =
+        this.database.prepare(`INSERT INTO playlists (id, name, snapshot, readable)
+        VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name,
+        snapshot = excluded.snapshot, readable = excluded.readable`);
+      const clear = this.database.prepare(
+        "DELETE FROM playlist_tracks WHERE playlist_id = ?",
+      );
+      // Existing songs keep their details, including when they were liked.
+      const addTrack =
+        this.database.prepare(`INSERT OR IGNORE INTO tracks (uri, spotify_id, title, album, year, added_at, liked)
+        VALUES (?, ?, ?, ?, ?, ?, 0)`);
+      const addArtist = this.database.prepare(
+        "INSERT OR IGNORE INTO artists (id, name, genres) VALUES (?, ?, '[]')",
+      );
+      const credit = this.database.prepare(
+        "INSERT OR IGNORE INTO track_artists (track_uri, artist_id, position) VALUES (?, ?, ?)",
+      );
+      const place = this.database.prepare(
+        "INSERT OR IGNORE INTO playlist_tracks (playlist_id, track_uri, position) VALUES (?, ?, ?)",
+      );
+      for (const playlist of playlists) {
+        savePlaylist.run(
+          playlist.id,
+          playlist.name,
+          playlist.snapshot,
+          Number(playlist.readable),
+        );
+        if (playlist.readable && playlist.tracks === null) continue;
+        clear.run(playlist.id);
+        playlist.tracks?.forEach((track, position) => {
+          const { changes } = addTrack.run(
+            track.uri,
+            track.id,
+            track.title,
+            track.album,
+            track.year,
+            track.addedAt,
+          );
+          if (changes)
+            track.artists.forEach((artist, index) => {
+              addArtist.run(artist.id, artist.name);
+              credit.run(track.uri, artist.id, index);
+            });
+          place.run(playlist.id, track.uri, position);
+        });
+      }
+      this.removeUnusedTracks();
+      this.linkKnownArtistTags();
+      this.database
+        .prepare(
+          "INSERT OR REPLACE INTO playlist_sync (id, completed_at) VALUES (1, ?)",
+        )
+        .run(syncedAt);
+    });
+  }
+
+  /** What the saved playlists cover, or null before the first playlist sync. */
+  playlistCoverage() {
+    const row = this.database
+      .prepare(`SELECT COUNT(*) AS total, COALESCE(SUM(readable), 0) AS readable,
+        (SELECT completed_at FROM playlist_sync WHERE id = 1) AS synced_at,
+        (SELECT COUNT(DISTINCT track_uri) FROM playlist_tracks) AS songs,
+        (SELECT COUNT(*) FROM tracks WHERE liked = 0) AS not_liked FROM playlists`)
+      .get();
+    if (!row?.synced_at) return null;
+    return {
+      searchable: Number(row?.readable),
+      not_readable: Number(row?.total) - Number(row?.readable),
+      songs: Number(row?.songs),
+      songs_not_in_liked: Number(row?.not_liked),
+      last_synced_at: String(row?.synced_at),
+    };
+  }
+
+  /** Throws when a playlist has no saved songs to search. */
+  requirePlaylists(ids: string[]): void {
+    const saved = this.playlistSnapshots();
+    const missing = ids.filter((id) => !saved.has(id));
+    if (missing.length)
+      throw new Error(
+        `These playlists aren't saved: ${missing.join(", ")}. Run sync_library, then retry. Playlists the user only follows can't be read.`,
+      );
+  }
+
+  /** Number of Liked Songs. */
   count(): number {
     return Number(
-      this.database.prepare("SELECT COUNT(*) AS total FROM tracks").get()
-        ?.total ?? 0,
+      this.database
+        .prepare("SELECT COUNT(*) AS total FROM tracks WHERE liked = 1")
+        .get()?.total ?? 0,
     );
   }
 
@@ -346,7 +499,7 @@ export class LibraryCache {
       }));
   }
 
-  identityTracks(): CatalogItem[] {
+  identityTracks(): (CatalogItem & { liked: boolean })[] {
     const artists = new Map<string, string[]>();
     const rows = this.database
       .prepare(
@@ -361,7 +514,7 @@ export class LibraryCache {
     }
     return this.database
       .prepare(
-        "SELECT uri, title, album, year FROM tracks ORDER BY added_at DESC, uri ASC",
+        "SELECT uri, title, album, year, liked FROM tracks ORDER BY added_at DESC, uri ASC",
       )
       .all()
       .map((row) => ({
@@ -369,6 +522,7 @@ export class LibraryCache {
         uri: String(row.uri),
         name: String(row.title),
         artists: artists.get(String(row.uri)) ?? [],
+        liked: Number(row.liked) === 1,
         album: String(row.album),
         year: row.year === null ? null : Number(row.year),
       }));
@@ -409,6 +563,13 @@ export class LibraryCache {
       .prepare(`INSERT INTO lastfm_artist_links (artist_id, lookup_key) VALUES (?, ?)
       ON CONFLICT(artist_id) DO UPDATE SET lookup_key = excluded.lookup_key`)
       .run(artistId, key);
+  }
+
+  /** Links artists whose tags were looked up before they joined the library. */
+  linkKnownArtistTags(): void {
+    this.database.exec(`INSERT OR IGNORE INTO lastfm_artist_links (artist_id, lookup_key)
+      SELECT a.id, l.cache_key FROM artists a
+      JOIN lastfm_lookups l ON l.cache_key = 'musicbrainz:artist:' || a.id`);
   }
 
   private tagsForTrack(uri: string, now: number): TagEvidence[] {
@@ -484,6 +645,16 @@ export class LibraryCache {
       );
       values.push(filters.artist_id);
     }
+    if (filters.source === "liked") conditions.push("t.liked = 1");
+    if (filters.source === "playlists")
+      conditions.push(
+        "EXISTS (SELECT 1 FROM playlist_tracks p WHERE p.track_uri = t.uri)",
+      );
+    if (filters.in_playlists?.length) {
+      conditions.push(`EXISTS (SELECT 1 FROM playlist_tracks p WHERE p.track_uri = t.uri
+        AND p.playlist_id IN (SELECT value FROM json_each(?)))`);
+      values.push(JSON.stringify(filters.in_playlists));
+    }
     for (const filterTag of filters.tags ??
       (filters.tag ? [filters.tag] : [])) {
       conditions.push(`EXISTS (SELECT 1 FROM track_artists ta
@@ -524,6 +695,9 @@ export class LibraryCache {
     const artistsQuery =
       this.database.prepare(`SELECT a.id, a.name, a.genres FROM track_artists ta
       JOIN artists a ON a.id = ta.artist_id WHERE ta.track_uri = ? ORDER BY ta.position`);
+    const playlistsQuery =
+      this.database.prepare(`SELECT p.name FROM playlist_tracks pt JOIN playlists p ON p.id = pt.playlist_id
+      WHERE pt.track_uri = ? ORDER BY p.name, p.id`);
     const tracks = rows.map((row): LibraryTrack => {
       const artists = artistsQuery.all(String(row.uri));
       return {
@@ -545,6 +719,10 @@ export class LibraryCache {
           ),
         ],
         tags: this.tagsForTrack(String(row.uri), now),
+        liked: Number(row.liked) === 1,
+        playlists: playlistsQuery
+          .all(String(row.uri))
+          .map((playlist) => String(playlist.name)),
       };
     });
     return { total, tracks };
