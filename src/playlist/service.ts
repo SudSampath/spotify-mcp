@@ -8,6 +8,7 @@ import {
 import { type CachedPlaylist, LibraryCache } from "../library/cache.js";
 import { trackIdentity } from "../spotify/catalog.js";
 import { SpotifyApiError, type SpotifyClient } from "../spotify/client.js";
+import type { SortableTrack } from "./sort.js";
 import type {
   CommitResult,
   PlaylistPreview,
@@ -34,7 +35,9 @@ const playlistSchema = z.object({
 const trackSchema = z.object({
   uri: z.string(),
   name: z.string(),
-  artists: z.array(z.object({ name: z.string() })).min(1),
+  artists: z
+    .array(z.object({ id: z.string().nullish(), name: z.string() }))
+    .min(1),
   is_local: z.boolean().optional(),
   is_playable: z.boolean().optional(),
 });
@@ -96,6 +99,12 @@ type PreviewInput = {
   public?: boolean;
   playlist_id?: string;
   uris: string[];
+  /** Songs a new playlist starts from; uris are the additions to them. */
+  source?: PlaylistTrack[];
+  arrange?: (
+    tracks: SortableTrack[],
+    cache: LibraryCache,
+  ) => Promise<SortableTrack[]>;
 };
 
 function safeError(error: unknown): string {
@@ -294,7 +303,7 @@ export class PlaylistService {
   /** Reads every song in a playlist, in playlist order. */
   async allTracks(id: string, signal?: AbortSignal) {
     const { name } = await this.readable(id, signal);
-    return { name, tracks: await this.contents(id, signal) };
+    return { name, ...(await this.contents(id, signal)) };
   }
 
   /**
@@ -337,7 +346,7 @@ export class PlaylistService {
         for (let next = queue.shift(); next; next = queue.shift()) {
           options.signal?.throwIfAborted();
           try {
-            const tracks = await this.contents(next.id, options.signal);
+            const { tracks } = await this.contents(next.id, options.signal);
             next.tracks = tracks.flatMap((track) => {
               const artists = track.artists.flatMap((name, index) => {
                 const id = track.artist_ids[index];
@@ -384,13 +393,15 @@ export class PlaylistService {
 
   private async contents(id: string, signal?: AbortSignal) {
     const tracks: PlaylistTrack[] = [];
+    let skipped = 0;
     let offset: number | null = 0;
     while (offset !== null) {
       const page = await this.page(id, ITEM_PAGE, offset, signal);
       tracks.push(...page.tracks);
+      skipped += page.skipped;
       offset = page.next_offset;
     }
-    return tracks;
+    return { tracks, skipped };
   }
 
   async preview(input: PreviewInput, options: Options = {}) {
@@ -399,8 +410,8 @@ export class PlaylistService {
       ? await this.editable(input.playlist_id, account, options.signal)
       : null;
     const present = target
-      ? await this.contents(target.id, options.signal)
-      : [];
+      ? (await this.contents(target.id, options.signal)).tracks
+      : (input.source ?? []);
     const songKey = (track: { name: string; artists: string[] }) =>
       trackIdentity({ artist: track.artists[0] ?? "", title: track.name });
     const presentUris = new Set(present.map((track) => track.uri));
@@ -410,9 +421,14 @@ export class PlaylistService {
       const identities = new Map(
         cache.identityTracks().map((track) => [track.uri, track]),
       );
-      const tracks: PreviewTrack[] = [];
+      let tracks: PreviewTrack[] = [];
+      const added: SortableTrack[] = [];
       const alreadyPresent: PlaylistPreview["already_present"] = [];
-      const accept = (index: number, track: PreviewTrack) => {
+      const accept = (
+        index: number,
+        track: PreviewTrack,
+        artistIds: (string | null)[],
+      ) => {
         const { uri, name, artists } = track;
         const reason = presentUris.has(uri)
           ? "same_track"
@@ -420,7 +436,10 @@ export class PlaylistService {
             ? "same_song_other_release"
             : null;
         if (reason) alreadyPresent.push({ index, uri, name, artists, reason });
-        else tracks.push(track);
+        else {
+          tracks.push(track);
+          added.push({ ...track, artist_ids: artistIds, is_new: true });
+        }
       };
       const invalid: PlaylistPreview["invalid"] = [];
       const duplicates: PlaylistPreview["duplicates"] = [];
@@ -441,12 +460,16 @@ export class PlaylistService {
         seen.set(uri, index);
         const local = identities.get(uri);
         if (local)
-          accept(index, {
-            uri,
-            name: local.name,
-            artists: local.artists,
-            source: local.liked ? "library" : "playlist",
-          });
+          accept(
+            index,
+            {
+              uri,
+              name: local.name,
+              artists: local.artists,
+              source: local.liked ? "library" : "playlist",
+            },
+            local.artist_ids,
+          );
         else {
           try {
             const parsed = trackSchema.safeParse(
@@ -467,12 +490,16 @@ export class PlaylistService {
               });
               continue;
             }
-            accept(index, {
-              uri,
-              name: parsed.data.name,
-              artists: parsed.data.artists.map((artist) => artist.name),
-              source: "catalog",
-            });
+            accept(
+              index,
+              {
+                uri,
+                name: parsed.data.name,
+                artists: parsed.data.artists.map((artist) => artist.name),
+                source: "catalog",
+              },
+              parsed.data.artists.map((artist) => artist.id ?? null),
+            );
           } catch (error) {
             if (!(error instanceof SpotifyApiError && error.status === 404))
               throw error;
@@ -480,6 +507,29 @@ export class PlaylistService {
           }
         }
         await options.onProgress?.(index + 1, input.uris.length);
+      }
+      if (input.arrange) {
+        const originals = new Map(
+          present.map((track): [string, SortableTrack] => [
+            track.uri,
+            {
+              uri: track.uri,
+              name: track.name,
+              artists: track.artists,
+              artist_ids: track.artist_ids,
+              source: identities.get(track.uri)?.liked ? "library" : "playlist",
+              is_new: false,
+            },
+          ]),
+        );
+        tracks = (
+          await input.arrange([...originals.values(), ...added], cache)
+        ).map(({ uri, name, artists, source }) => ({
+          uri,
+          name,
+          artists,
+          source,
+        }));
       }
       const now = this.now();
       const preview: PlaylistPreview = {

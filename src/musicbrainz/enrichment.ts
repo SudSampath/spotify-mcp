@@ -5,12 +5,15 @@ import {
   LINK_BATCH,
   type MusicBrainzArtist,
   MusicBrainzClient,
+  MusicBrainzError,
 } from "./client.js";
 
 const ARTIST_URL = "https://musicbrainz.org/artist/";
 const DAY = 24 * 60 * 60 * 1_000;
 const POSITIVE_TTL = 90 * DAY;
 const EMPTY_TTL = 30 * DAY;
+/** Keeps a call well inside the 60-second tool limit Codex uses by default. */
+const LOOKUP_DEADLINE_MS = 30_000;
 
 export interface ArtistTaggingProgress {
   processed: number;
@@ -79,6 +82,38 @@ export async function tagLibraryArtists(
   } finally {
     if (acquired) cache.releaseSync(owner);
     cache.close();
+  }
+}
+
+/**
+ * Looks up and saves artists for a tool call that is waiting. Returns false
+ * when MusicBrainz was too busy to answer for all of them.
+ */
+export async function lookUpArtists(
+  cache: LibraryCache,
+  client: MusicBrainzClient,
+  due: { id: string; name: string }[],
+  options: { now: () => number; signal?: AbortSignal | undefined },
+): Promise<boolean> {
+  const { now, signal } = options;
+  const deadline = AbortSignal.timeout(LOOKUP_DEADLINE_MS);
+  try {
+    for (let index = 0; index < due.length; index += LINK_BATCH) {
+      const batch = due.slice(index, index + LINK_BATCH);
+      const found = await client.getArtists(
+        batch.map(({ id }) => id),
+        signal ? AbortSignal.any([signal, deadline]) : deadline,
+      );
+      for (const artist of batch)
+        cache.saveTagLookup(artistLookup(artist, found.get(artist.id), now()));
+    }
+    return true;
+  } catch (error) {
+    signal?.throwIfAborted();
+    if (!(error instanceof MusicBrainzError) && !deadline.aborted) throw error;
+    return false;
+  } finally {
+    if (due.length) cache.linkKnownArtistTags();
   }
 }
 

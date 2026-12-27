@@ -56,6 +56,7 @@ it("Given the built server without credentials, when a stdio client connects, th
       "resolve_tracks",
       "resume",
       "search",
+      "sort_playlist",
       "sync_library",
       "transfer_playback",
     ]);
@@ -75,6 +76,7 @@ it("Given the built server without credentials, when a stdio client connects, th
       "now_playing",
       "resolve_tracks",
       "search",
+      "sort_playlist",
     ]);
     expect(stderr).toBe("");
   } finally {

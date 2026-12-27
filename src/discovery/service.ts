@@ -10,8 +10,8 @@ import {
   ListenBrainzError,
   type SimilarArtist,
 } from "../listenbrainz/client.js";
-import { MusicBrainzClient, MusicBrainzError } from "../musicbrainz/client.js";
-import { artistLookup, cacheKey } from "../musicbrainz/enrichment.js";
+import { MusicBrainzClient } from "../musicbrainz/client.js";
+import { cacheKey, lookUpArtists } from "../musicbrainz/enrichment.js";
 import type { PlaylistService, PlaylistTrack } from "../playlist/service.js";
 import {
   type CatalogService,
@@ -22,8 +22,6 @@ import {
 
 /** Tag overlap below this is too weak to suggest an artist on its own. */
 const MIN_TAG_OVERLAP = 0.4;
-/** Keeps a call well inside the 60-second tool limit Codex uses by default. */
-const LOOKUP_DEADLINE_MS = 30_000;
 const MAX_SEEDS = 5;
 
 export interface DiscoveryInput {
@@ -148,29 +146,18 @@ export class DiscoveryService {
       if (match && id) outside.set(key, { id, name: match.name });
     }
     // MusicBrainz is often busy: ask once for all, and keep what it returns.
-    const due = [...outside.values()].filter(
-      ({ id }) => !cache.readTagLookup(cacheKey(id), this.now()),
+    const complete = await lookUpArtists(
+      cache,
+      this.musicbrainz,
+      [...outside.values()].filter(
+        ({ id }) => !cache.readTagLookup(cacheKey(id), this.now()),
+      ),
+      { now: this.now, signal },
     );
-    if (due.length) {
-      const deadline = AbortSignal.timeout(LOOKUP_DEADLINE_MS);
-      try {
-        const found = await this.musicbrainz.getArtists(
-          due.map(({ id }) => id),
-          signal ? AbortSignal.any([signal, deadline]) : deadline,
-        );
-        for (const artist of due)
-          cache.saveTagLookup(
-            artistLookup(artist, found.get(artist.id), this.now()),
-          );
-      } catch (error) {
-        signal?.throwIfAborted();
-        if (!(error instanceof MusicBrainzError) && !deadline.aborted)
-          throw error;
-        warnings.push(
-          "MusicBrainz is busy, so some example artists could not be looked up. Try again shortly.",
-        );
-      }
-    }
+    if (!complete)
+      warnings.push(
+        "MusicBrainz is busy, so some example artists could not be looked up. Try again shortly.",
+      );
     for (const [key, { id, name }] of outside) {
       const lookup = cache.readTagLookup(cacheKey(id), this.now());
       if (lookup && !lookup.notFound)

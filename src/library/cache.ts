@@ -499,18 +499,22 @@ export class LibraryCache {
       }));
   }
 
-  identityTracks(): (CatalogItem & { liked: boolean })[] {
-    const artists = new Map<string, string[]>();
+  identityTracks(): (CatalogItem & {
+    liked: boolean;
+    artist_ids: string[];
+  })[] {
+    const artists = new Map<string, { names: string[]; ids: string[] }>();
     const rows = this.database
       .prepare(
-        `SELECT ta.track_uri, a.name FROM track_artists ta JOIN artists a ON a.id = ta.artist_id ORDER BY ta.track_uri, ta.position`,
+        `SELECT ta.track_uri, a.id, a.name FROM track_artists ta JOIN artists a ON a.id = ta.artist_id ORDER BY ta.track_uri, ta.position`,
       )
       .all();
     for (const row of rows) {
       const uri = String(row.track_uri);
-      const names = artists.get(uri) ?? [];
-      names.push(String(row.name));
-      artists.set(uri, names);
+      const credits = artists.get(uri) ?? { names: [], ids: [] };
+      credits.names.push(String(row.name));
+      credits.ids.push(String(row.id));
+      artists.set(uri, credits);
     }
     return this.database
       .prepare(
@@ -521,7 +525,8 @@ export class LibraryCache {
         type: "track",
         uri: String(row.uri),
         name: String(row.title),
-        artists: artists.get(String(row.uri)) ?? [],
+        artists: artists.get(String(row.uri))?.names ?? [],
+        artist_ids: artists.get(String(row.uri))?.ids ?? [],
         liked: Number(row.liked) === 1,
         album: String(row.album),
         year: row.year === null ? null : Number(row.year),

@@ -3,6 +3,7 @@ import { DiscoveryService } from "./discovery/service.js";
 import { SERVER_INSTRUCTIONS } from "./instructions.js";
 import type { LibraryCache } from "./library/cache.js";
 import { PlaylistService } from "./playlist/service.js";
+import { PlaylistSorter } from "./playlist/sort.js";
 import { registerBuildPlaylistPrompt } from "./prompts/build-playlist.js";
 import { CatalogService } from "./spotify/catalog.js";
 import type { SpotifyClient } from "./spotify/client.js";
@@ -21,6 +22,7 @@ export function createServer(
     openCache: openLibraryCache,
     playlists,
   }),
+  sorter = new PlaylistSorter(playlists),
 ): McpServer {
   const server = new McpServer(
     { name: "spotify-mcp", version: "0.1.0" },
@@ -30,7 +32,7 @@ export function createServer(
     },
   );
   registerPlaybackTools(server, client);
-  registerPlaylistTools(server, playlists);
+  registerPlaylistTools(server, playlists, sorter);
   registerCatalogTools(server, client);
   registerLibraryTools(server, client, openLibraryCache, playlists);
   registerDiscoveryTools(server, discovery);

@@ -117,10 +117,11 @@ Batch resolution sends progress notifications when the MCP client requests them.
 | `get_playlist_tracks({playlist_id, limit?, offset?})`  | Read songs in a playlist you own or collaborate on, in order, up to 100 per page. Marks songs that are also in Liked Songs.                     |
 | `create_playlist({name, description?, uris, public?})` | Prepare a local preview for a new playlist. Defaults to private; no Spotify changes.                                                            |
 | `add_to_playlist({playlist_id, uris})`                 | Prepare a local preview of additions to an existing owned or collaborative playlist. No Spotify changes.                                        |
+| `sort_playlist({playlist_id, name?, uris?})`           | Prepare a local preview of a new playlist with an existing one's songs grouped by broad genre, plus new songs. No Spotify changes.              |
 | `commit_playlist({preview_id})`                        | Write the exact approved preview: create a playlist if needed, then append tracks in batches of at most 100.                                    |
 
 First use library filtering/discovery and `resolve_tracks` to choose real tracks.
-Both preview tools accept at most 500 track URIs. They preserve input order, list
+`create_playlist` and `add_to_playlist` accept at most 500 track URIs. They preserve input order, list
 removed duplicates and invalid/unavailable URIs, and tag tracks as `library` or
 `catalog`. Cached identities are reused; catalog URIs are verified with Spotify.
 Only valid, verified tracks enter the preview. An empty preview cannot be committed.
@@ -148,10 +149,30 @@ preview; never automatically repeat a possibly successful write. Interrupted
 processes likewise retain their claim and report uncertainty. Rate-limit rejections
 still use the HTTP client's bounded retries and `Retry-After` handling.
 
-`list_playlists`, `create_playlist`, and `add_to_playlist` are annotated read-only
-with respect to Spotify. Only `commit_playlist` changes playlists. No deletion,
-removal, or reordering tools are provided. Test coverage includes the complete
+`list_playlists`, `create_playlist`, `add_to_playlist`, and `sort_playlist` are annotated read-only
+with respect to Spotify. Only `commit_playlist` changes playlists. No tool
+deletes, removes, or reorders songs in an existing playlist. Test coverage includes the complete
 sync → resolve → preview → commit flow using synthetic data and mocked HTTP.
+
+### Sorted versions of a playlist
+
+Ask for something like "make a sorted version of my Peloton playlist with 15 new songs".
+`sort_playlist` reads a playlist you own or collaborate on and previews a **new** private
+playlist named `<name> (sorted)`. The original never changes.
+
+- **Every song gets one broad genre:** Rock, Metal, Indie & Alternative, Punk, Hip-Hop,
+  Dance & Electronic, R&B, Soul & Funk, Pop, Reggae, African & Latin, Folk & Country,
+  Jazz & Blues, or Ambient & Classical. The largest genre comes first, and songs keep their
+  original order inside each one.
+- **The genre is the lead artist's,** taken from their MusicBrainz tags by vote. A guest's
+  genre is used only when the lead artist has none. A song that differs from its artist's
+  usual style can land in the wrong group, and nothing measures tempo or energy.
+- **Songs with no known genre** are kept in a last group, not dropped or guessed.
+- **New songs** (up to 100 `uris`) come from Liked Songs first, then the catalog. They are marked `NEW` at the end of their genre. Songs already
+  in the playlist, including other releases, are left out. Artists that were never looked up
+  are checked with MusicBrainz first.
+- **Limits:** 1,000 songs in total. Repeats are removed. Podcasts, local files and removed
+  songs can't be copied; the preview counts both.
 
 ## Agent guidance
 

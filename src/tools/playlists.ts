@@ -1,6 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
 import type { PlaylistService } from "../playlist/service.js";
+import type { PlaylistSorter } from "../playlist/sort.js";
 import { runSpotifyTool } from "../spotify/session.js";
 import { short } from "./library.js";
 
@@ -15,6 +16,7 @@ const readOnly = {
 export function registerPlaylistTools(
   server: McpServer,
   playlists: PlaylistService,
+  sorter: PlaylistSorter,
 ): void {
   server.registerTool(
     "list_playlists",
@@ -120,6 +122,44 @@ export function registerPlaylistTools(
         return {
           content: [{ type: "text", text: JSON.stringify(data) }],
           structuredContent: data,
+        };
+      }),
+  );
+  server.registerTool(
+    "sort_playlist",
+    {
+      description:
+        "PREVIEW ONLY: prepare a new private playlist holding every song of an existing one, grouped by broad genre, plus any new songs you pass in uris. The original never changes. Choose new songs first: discover_tracks with this playlist_id and source liked, then catalog songs from resolve_tracks; ones already in the playlist, including other releases of the same song, are left out. New songs are marked NEW at the end of their genre. Genres come from artists' community tags, not measured audio, and songs without one are kept in a last group. Handles up to 1,000 songs. Show the full preview and obtain explicit user approval before commit_playlist.",
+      inputSchema: z.strictObject({
+        playlist_id: playlistId,
+        name: z.string().trim().min(1).max(100).optional(),
+        uris: z.array(z.string().max(2048)).max(100).default([]),
+      }),
+      annotations: readOnly,
+    },
+    (input, context) =>
+      runSpotifyTool(async () => {
+        const { groups, preview } = await sorter.sort(
+          input,
+          context.mcpReq.signal,
+        );
+        const text = groups.map((group) =>
+          [
+            `\n${group.genre ?? "No genre found"} (${group.tracks.length})`,
+            ...group.tracks.map(
+              (track) =>
+                `${track.is_new ? `NEW (${track.source}) ` : ""}${short(track.artists.join(", "), 40)} – ${short(track.name, 60)}`,
+            ),
+          ].join("\n"),
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `${JSON.stringify(preview)}\n${text.join("\n")}`,
+            },
+          ],
+          structuredContent: preview,
         };
       }),
   );
