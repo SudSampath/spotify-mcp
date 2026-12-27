@@ -65,6 +65,7 @@ const itemPageSchema = z.object({
   next: z.string().nullable(),
 });
 const ITEM_PAGE = 100;
+const PREVIEW_TTL_MS = 30 * 60 * 1_000;
 const ITEM_FIELDS =
   "total,next,items(added_at,is_local,item(type,uri,name,artists(id,name),album(name,release_date)))";
 class PlaylistUnreadableError extends Error {
@@ -546,7 +547,7 @@ export class PlaylistService {
         already_present: alreadyPresent,
         invalid,
         created_at: now,
-        expires_at: now + 30 * 60 * 1000,
+        expires_at: now + PREVIEW_TTL_MS,
         library_synced_at: cache.state()?.completedAt ?? null,
       };
       cache.playlistPreviews().save(preview);
@@ -570,6 +571,75 @@ export class PlaylistService {
             ],
         message:
           "No Spotify changes were made. Show this exact preview and wait for explicit user approval before calling commit_playlist. The token is single-use and expires in 30 minutes. Existing playlist items are preserved, and songs listed in already_present will not be added again.",
+      };
+    } finally {
+      cache.close();
+    }
+  }
+
+  /** Saves one preview per new playlist from songs that are already synced. */
+  async previewSaved<T>(
+    build: (cache: LibraryCache) => {
+      playlists: { name: string; tracks: PreviewTrack[] }[];
+      result: T;
+    },
+    signal?: AbortSignal,
+  ) {
+    const account = await this.account(signal);
+    const cache = await this.openCache();
+    try {
+      const { playlists, result } = build(cache);
+      const now = this.now();
+      const expires = now + PREVIEW_TTL_MS;
+      const store = cache.playlistPreviews();
+      const previewIds = playlists.map(({ name, tracks }) => {
+        const preview_id = randomUUID();
+        store.save({
+          preview_id,
+          action: "create",
+          account_id: account,
+          name,
+          description: "",
+          public: false,
+          playlist_id: null,
+          playlist_url: null,
+          tracks,
+          duplicates: [],
+          already_present: [],
+          invalid: [],
+          created_at: now,
+          expires_at: expires,
+          library_synced_at: cache.state()?.completedAt ?? null,
+        });
+        return preview_id;
+      });
+      return {
+        result,
+        previewIds,
+        expires_at: new Date(expires).toISOString(),
+      };
+    } finally {
+      cache.close();
+    }
+  }
+
+  /** Pages through the exact songs a saved preview would write. */
+  async previewTracks(id: string, limit: number, offset: number) {
+    const cache = await this.openCache();
+    try {
+      const preview = cache.playlistPreviews().get(id)?.preview;
+      if (!preview)
+        throw new Error("Preview not found. Prepare a new preview.");
+      const tracks = preview.tracks.slice(offset, offset + limit);
+      const next = offset + tracks.length;
+      return {
+        name: preview.name,
+        total: preview.tracks.length,
+        offset,
+        tracks,
+        next_offset:
+          tracks.length && next < preview.tracks.length ? next : null,
+        expires_at: new Date(preview.expires_at).toISOString(),
       };
     } finally {
       cache.close();

@@ -457,6 +457,31 @@ export class LibraryCache {
       );
   }
 
+  /** URIs of the songs in Liked Songs and/or the given playlists. */
+  songUris(liked: boolean, playlists: "all" | string[]): Set<string> {
+    const all = playlists === "all";
+    return new Set(
+      this.database
+        .prepare(`SELECT uri FROM tracks WHERE (? AND liked = 1)
+          OR uri IN (SELECT track_uri FROM playlist_tracks
+            WHERE ? OR playlist_id IN (SELECT value FROM json_each(?)))`)
+        .all(Number(liked), Number(all), JSON.stringify(all ? [] : playlists))
+        .map((row) => String(row.uri)),
+    );
+  }
+
+  /** Names of saved playlists, split by whether Spotify lets the app read them. */
+  playlistNames(): { readable: string[]; not_readable: string[] } {
+    const rows = this.database
+      .prepare("SELECT name, readable FROM playlists ORDER BY name, id")
+      .all();
+    const names = (readable: number) =>
+      rows
+        .filter((row) => Number(row.readable) === readable)
+        .map((row) => String(row.name));
+    return { readable: names(1), not_readable: names(0) };
+  }
+
   /** Number of Liked Songs. */
   count(): number {
     return Number(

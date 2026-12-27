@@ -2,12 +2,14 @@ import type { LibraryCache } from "../library/cache.js";
 import { broadGenre } from "../library/genres.js";
 import { MusicBrainzClient } from "../musicbrainz/client.js";
 import { cacheKey, lookUpArtists } from "../musicbrainz/enrichment.js";
+import { normalizeName, trackIdentity } from "../spotify/catalog.js";
 import type { PlaylistService } from "./service.js";
 import type { PreviewTrack } from "./store.js";
 
 /** More than this is too long to show in full for approval. */
 export const MAX_SORTED_TRACKS = 1_000;
 const NAME_LIMIT = 100;
+const SAMPLES = 8;
 const SUFFIX = " (sorted)";
 
 /** A song to sort, with what is needed to find its genre. */
@@ -16,18 +18,33 @@ export interface SortableTrack extends PreviewTrack {
   is_new: boolean;
 }
 
-export interface GenreGroup {
+type SavedSong = ReturnType<LibraryCache["identityTracks"]>[number];
+
+export interface GenreGroup<T = SortableTrack> {
   /** Null when no credited artist has a known genre. */
   genre: string | null;
-  tracks: SortableTrack[];
+  tracks: T[];
+}
+
+/** Reads each artist's broad genre from saved tags, even expired ones. */
+function genreReader(cache: LibraryCache) {
+  const genres = new Map<string, string | null>();
+  return (id: string): string | null => {
+    let genre = genres.get(id);
+    if (genre === undefined) {
+      genre = broadGenre(cache.readTagLookup(cacheKey(id), 0)?.tags ?? []);
+      genres.set(id, genre);
+    }
+    return genre;
+  };
 }
 
 /** Largest genre first, songs without one last, otherwise in the given order. */
-export function groupByGenre(
-  tracks: SortableTrack[],
+export function groupByGenre<T extends { artist_ids: (string | null)[] }>(
+  tracks: T[],
   genreOf: (artistId: string) => string | null,
-): GenreGroup[] {
-  const groups = new Map<string | null, SortableTrack[]>();
+): GenreGroup<T>[] {
+  const groups = new Map<string | null, T[]>();
   for (const track of tracks) {
     let genre: string | null = null;
     // The lead artist decides; guests only count when the lead has no genre.
@@ -46,6 +63,21 @@ export function groupByGenre(
         Number(a.genre === null) - Number(b.genre === null) ||
         b.tracks.length - a.tracks.length,
     );
+}
+
+/** One song each by a genre's most frequent artists, to show what it holds. */
+function samples(tracks: { name: string; artists: string[] }[]): string[] {
+  const artists = new Map<string, { count: number; title: string }>();
+  for (const { artists: names, name } of tracks) {
+    const lead = names[0] ?? "";
+    const entry = artists.get(lead) ?? { count: 0, title: name };
+    entry.count++;
+    artists.set(lead, entry);
+  }
+  return [...artists]
+    .sort((a, b) => b[1].count - a[1].count)
+    .slice(0, SAMPLES)
+    .map(([artist, { title }]) => `${artist} – ${title}`);
 }
 
 export class PlaylistSorter {
@@ -89,16 +121,7 @@ export class PlaylistSorter {
         warnings.push(
           "MusicBrainz is busy, so some artists have no genre yet. Their songs are in the last group; sorting again later may place them.",
         );
-      const genres = new Map<string, string | null>();
-      const genreOf = (id: string) => {
-        if (!genres.has(id))
-          genres.set(
-            id,
-            broadGenre(cache.readTagLookup(cacheKey(id), 0)?.tags ?? []),
-          );
-        return genres.get(id) ?? null;
-      };
-      groups = groupByGenre(tracks, genreOf);
+      groups = groupByGenre(tracks, genreReader(cache));
       return groups.flatMap((group) => group.tracks);
     };
     const { tracks, ...preview } = await this.playlists.preview(
@@ -132,6 +155,90 @@ export class PlaylistSorter {
           songs: group.tracks.length,
         })),
       },
+    };
+  }
+
+  /**
+   * Plans one new playlist per broad genre from saved songs. Each genre gets
+   * its own preview, so the user can approve all, some or none of them.
+   */
+  async plan(
+    input: { liked: boolean; playlists: "all" | "none" | string[] },
+    signal?: AbortSignal,
+  ) {
+    const { result, previewIds, expires_at } =
+      await this.playlists.previewSaved((cache) => {
+        const chosen = input.playlists === "none" ? [] : input.playlists;
+        const synced = cache.state();
+        const saved = cache.playlistCoverage();
+        if ((input.liked && !synced) || (chosen.length > 0 && !saved))
+          throw new Error(
+            "These songs aren't saved yet. Run sync_library, then retry.",
+          );
+        if (chosen !== "all") cache.requirePlaylists(chosen);
+        const uris = cache.songUris(input.liked, chosen);
+        const songs = new Map<string, SavedSong>();
+        for (const track of cache.identityTracks()) {
+          if (!uris.has(track.uri)) continue;
+          const artist = track.artists[0] ?? "";
+          // Titles made only of symbols can't be compared, so keep them all.
+          const key =
+            normalizeName(artist) && normalizeName(track.name)
+              ? trackIdentity({ artist, title: track.name })
+              : track.uri;
+          // Keep the liked release when a song was saved more than once.
+          const kept = songs.get(key);
+          if (!kept || (track.liked && !kept.liked)) songs.set(key, track);
+        }
+        const groups = groupByGenre([...songs.values()], genreReader(cache));
+        const names = cache.playlistNames();
+        return {
+          playlists: groups.map(({ genre, tracks }) => ({
+            name: genre ?? "Unsorted",
+            tracks: tracks.map(({ uri, name, artists, liked }) => ({
+              uri,
+              name,
+              artists,
+              source: liked ? ("library" as const) : ("playlist" as const),
+            })),
+          })),
+          result: {
+            groups,
+            sources: {
+              liked_songs: input.liked,
+              playlists: chosen === "all" ? names.readable : chosen,
+              ...(chosen === "all" ? { not_readable: names.not_readable } : {}),
+              liked_songs_synced_at: synced?.completedAt ?? null,
+              playlists_synced_at: saved?.last_synced_at ?? null,
+            },
+            unique_songs: songs.size,
+            repeats_merged: uris.size - songs.size,
+            artists_not_looked_up: cache.tagCoverage(this.now()).artists
+              .unprocessed,
+          },
+        };
+      }, signal);
+    const { groups, artists_not_looked_up, ...summary } = result;
+    const genres = groups.map(({ genre, tracks }, index) => ({
+      genre,
+      songs: tracks.length,
+      samples: samples(tracks),
+      preview_id: previewIds[index],
+    }));
+    return {
+      status: "plan" as const,
+      ...summary,
+      genres: genres.filter(({ genre }) => genre !== null),
+      unsorted: genres.find(({ genre }) => genre === null) ?? null,
+      warnings: artists_not_looked_up
+        ? [
+            `${artists_not_looked_up} artists have not been looked up yet, so their songs may be unsorted. Running pnpm enrich:all in a terminal, then planning again, may place them.`,
+          ]
+        : [],
+      expires_at,
+      requires_confirmation: true,
+      message:
+        "No Spotify changes were made. Show every genre with its size and samples, the unsorted count, and any playlists that could not be read. Then ask which genres to create. Call commit_playlist once for each genre the user explicitly approves; each creates one private playlist with all of its songs. Use get_preview_tracks to show a genre's full song list.",
     };
   }
 }

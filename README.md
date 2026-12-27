@@ -118,6 +118,8 @@ Batch resolution sends progress notifications when the MCP client requests them.
 | `create_playlist({name, description?, uris, public?})` | Prepare a local preview for a new playlist. Defaults to private; no Spotify changes.                                                            |
 | `add_to_playlist({playlist_id, uris})`                 | Prepare a local preview of additions to an existing owned or collaborative playlist. No Spotify changes.                                        |
 | `sort_playlist({playlist_id, name?, uris?})`           | Prepare a local preview of a new playlist with an existing one's songs grouped by broad genre, plus new songs. No Spotify changes.              |
+| `sort_into_genres({liked?, playlists?})`               | Plan one new playlist per broad genre from Liked Songs and any or all playlists. No Spotify changes.                                            |
+| `get_preview_tracks({preview_id, limit?, offset?})`    | List the exact songs a preview would write, up to 200 per page.                                                                                 |
 | `commit_playlist({preview_id})`                        | Write the exact approved preview: create a playlist if needed, then append tracks in batches of at most 100.                                    |
 
 First use library filtering/discovery and `resolve_tracks` to choose real tracks.
@@ -149,7 +151,7 @@ preview; never automatically repeat a possibly successful write. Interrupted
 processes likewise retain their claim and report uncertainty. Rate-limit rejections
 still use the HTTP client's bounded retries and `Retry-After` handling.
 
-`list_playlists`, `create_playlist`, `add_to_playlist`, and `sort_playlist` are annotated read-only
+`list_playlists`, `create_playlist`, `add_to_playlist`, `sort_playlist`, `sort_into_genres`, and `get_preview_tracks` are annotated read-only
 with respect to Spotify. Only `commit_playlist` changes playlists. No tool
 deletes, removes, or reorders songs in an existing playlist. Test coverage includes the complete
 sync → resolve → preview → commit flow using synthetic data and mocked HTTP.
@@ -173,6 +175,25 @@ playlist named `<name> (sorted)`. The original never changes.
   are checked with MusicBrainz first.
 - **Limits:** 1,000 songs in total. Repeats are removed. Podcasts, local files and removed
   songs can't be copied; the preview counts both.
+
+### Sort songs into genre playlists
+
+Ask for something like "sort all my playlists into genres" or "sort my Liked Songs and
+Shazams by genre". `sort_into_genres` plans one new private playlist per genre, using the
+same genres and rules as above.
+
+- **Sources:** Liked Songs and every readable playlist by default. Set `liked` to `false`, or
+  set `playlists` to `"none"` or a list of playlist IDs, to narrow it. Playlists you only
+  follow can't be read, so the plan names them.
+- **The plan** shows each genre's size and up to eight sample songs. Nothing is created until
+  you approve it, and you can approve all, some, or none of the genres. Use
+  `get_preview_tracks` to see a genre's full list first.
+- **Each song appears once,** in one genre or in "unsorted". Songs saved more than once,
+  including remasters, are merged, keeping the liked release. Counts add up to the unique total.
+- **Large genres** still become one playlist; songs are written 100 at a time. If a write fails
+  partway, the result says how many songs were added, and that preview can't be retried.
+- **It uses the last sync,** so run `sync_library` first if your music has changed. Running it
+  again plans new playlists and doesn't update earlier ones.
 
 ## Agent guidance
 

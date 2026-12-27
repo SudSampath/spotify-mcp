@@ -7,11 +7,24 @@ import { short } from "./library.js";
 
 const uris = z.array(z.string().max(2048)).min(1).max(500);
 export const playlistId = z.string().regex(/^[A-Za-z0-9]{22}$/);
+/** The most songs a preview prepared from chosen URIs can hold. */
+const MAX_LISTED_URIS = 500;
 const readOnly = {
   readOnlyHint: true,
   destructiveHint: false,
   openWorldHint: true,
 };
+
+/** Replaces URI lists too long for a chat reply with their counts. */
+function withoutLongLists(result: object): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(result).map(([key, value]) =>
+      Array.isArray(value) && value.length > MAX_LISTED_URIS
+        ? [key.replace(/_uris$/, "_uri_count"), value.length]
+        : [key, value],
+    ),
+  );
+}
 
 export function registerPlaylistTools(
   server: McpServer,
@@ -164,6 +177,69 @@ export function registerPlaylistTools(
       }),
   );
   server.registerTool(
+    "sort_into_genres",
+    {
+      description:
+        "PLAN ONLY: sort saved songs from Liked Songs and any or all playlists into about a dozen broad genres, one new playlist each. Every song lands in exactly one genre or in unsorted, and songs saved more than once are merged. By default uses Liked Songs and all readable playlists; set liked to false or pass playlist IDs from list_playlists to narrow it. Returns each genre's size, sample songs and preview_id, and makes no Spotify changes. Uses songs from the last sync_library, so sync first if it's old. Genres come from artists' community tags, not measured audio. Show the plan, then call commit_playlist only for the genres the user explicitly approves. Running it again plans new playlists; it never updates earlier ones.",
+      inputSchema: z
+        .strictObject({
+          liked: z.boolean().default(true),
+          playlists: z
+            .union([
+              z.enum(["all", "none"]),
+              z.array(playlistId).min(1).max(50),
+            ])
+            .default("all"),
+        })
+        .refine((input) => input.liked || input.playlists !== "none", {
+          message: "Choose Liked Songs, playlists or both.",
+        }),
+      annotations: readOnly,
+    },
+    (input, context) =>
+      runSpotifyTool(async () => {
+        const data = await sorter.plan(input, context.mcpReq.signal);
+        return {
+          content: [{ type: "text", text: JSON.stringify(data) }],
+          structuredContent: data,
+        };
+      }),
+  );
+  server.registerTool(
+    "get_preview_tracks",
+    {
+      description:
+        "List the exact songs a preview_id would write, in order, one line each: artist – title – library, playlist or catalog. Use it when the user wants to see a genre from sort_into_genres before approving it. Page with limit/offset until next_offset is null. Makes no changes.",
+      inputSchema: z.strictObject({
+        preview_id: z.uuid(),
+        limit: z.number().int().min(1).max(200).default(100),
+        offset: z.number().int().min(0).max(100_000).default(0),
+      }),
+      annotations: { ...readOnly, openWorldHint: false },
+    },
+    (input) =>
+      runSpotifyTool(async () => {
+        const { tracks, ...page } = await playlists.previewTracks(
+          input.preview_id,
+          input.limit,
+          input.offset,
+        );
+        const lines = tracks.map(
+          (track) =>
+            `${short(track.artists.join(", "), 40)} – ${short(track.name, 60)} – ${track.source}`,
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `${page.name}: total=${page.total} offset=${page.offset} returned=${tracks.length} next_offset=${page.next_offset ?? "none"}\n${lines.join("\n")}`,
+            },
+          ],
+          structuredContent: { ...page, returned: tracks.length },
+        };
+      }),
+  );
+  server.registerTool(
     "commit_playlist",
     {
       description:
@@ -179,7 +255,7 @@ export function registerPlaylistTools(
     (input, context) =>
       runSpotifyTool(async () => {
         const token = context.mcpReq._meta?.progressToken;
-        const data = await playlists.commit(input.preview_id, {
+        const result = await playlists.commit(input.preview_id, {
           signal: context.mcpReq.signal,
           onProgress: async (added, total) => {
             if (typeof token === "string" || typeof token === "number")
@@ -194,6 +270,7 @@ export function registerPlaylistTools(
               });
           },
         });
+        const data = withoutLongLists(result);
         return {
           content: [{ type: "text", text: JSON.stringify(data) }],
           structuredContent: data,
