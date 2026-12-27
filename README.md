@@ -279,6 +279,33 @@ The ListenBrainz dataset is an experimental public endpoint and needs no account
 is unavailable, tag matching still works and the response includes a warning. Discovery
 never changes playlists, playback, or accounts.
 
+## Connect Claude Code and Codex
+
+Finish `pnpm install`, `pnpm build`, and [Spotify login](#connect-your-spotify-account)
+first. Then, from this project's directory, register the server with either client or
+both:
+
+```sh
+claude mcp add --scope user spotify -- "$(command -v node)" "$PWD/dist/index.js"
+codex mcp add spotify -- "$(command -v node)" "$PWD/dist/index.js"
+```
+
+Both commands save absolute paths, so the server starts from any directory. Rerun them
+if Node or this project moves, and run `pnpm build` after pulling changes.
+
+Codex stops a tool call after 60 seconds by default, which is too short for a first
+`sync_library`. Raise the limit in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.spotify]
+tool_timeout_sec = 600
+```
+
+Keep the `command` and `args` lines that `codex mcp add` wrote under the same heading.
+Check the connection with `claude mcp list` and `codex mcp list`, then start a new
+session. Ask for a playlist in plain language, for example "25 tracks of late-night
+jazz-funk like Herbie Hancock – Chameleon, my Liked Songs first".
+
 ## Connect your Spotify account
 
 1. Create a personal app in the [Spotify Developer Dashboard](https://developer.spotify.com/dashboard)
