@@ -18,7 +18,6 @@ export function registerDiscoveryTools(
           tags: z.array(z.string().trim().min(1).max(200)).max(5).default([]),
           seeds: z.array(trackInputSchema).max(5).default([]),
           limit: z.number().int().min(1).max(50).default(20),
-          tag_level: z.enum(["any", "track", "artist"]).default("any"),
         })
         .refine((input) => input.tags.length + input.seeds.length > 0, {
           message: "Provide at least one tag or seed track.",

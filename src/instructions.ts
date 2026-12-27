@@ -6,7 +6,7 @@
 export const SERVER_INSTRUCTIONS = `Building a playlist: 1) get_library with limit 1 to check the cache and tag coverage; 2) get_library with a tag filter, or discover_tracks; 3) resolve_tracks for your own catalog suggestions; 4) create_playlist, which only previews; 5) show the full preview, then call commit_playlist only after the user explicitly approves it in chat. The original request is not approval. Never dump the whole library. Tags are community labels, not measured tempo or BPM.
 
 Details:
-- Library: always filter get_library (tag, artist, year, added_after) and page with limit/offset. If it reports needs_sync, run sync_library first. If tag coverage is low, say so. Do not loop enrich_library over the library; the user can run \`pnpm enrich:all\` in a terminal.
+- Library: always filter get_library (tag, artist, year, added_after) and page with limit/offset. If it reports needs_sync, run sync_library first. If tag coverage is low, say so. The user can improve it by running \`pnpm enrich:all\` in a terminal.
 - Discovery: discover_tracks finds Liked Songs that fit up to five tags and five example tracks. Several tags must all match, so start with one or two. If it returns too few, suggest catalog songs yourself, using the similar artists it lists.
 - Suggestions: pass artist/title ideas of your own through resolve_tracks. Use only matched URIs; never invent one or use unresolved tracks.
 - Preview: show every track in order with its library or catalog label, plus removed duplicates and invalid tracks. If the user wants changes, make a new preview and ask again. Playlists are private unless the user asks otherwise.

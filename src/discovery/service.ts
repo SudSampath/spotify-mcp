@@ -1,9 +1,9 @@
-import { normalizeTag } from "../lastfm/types.js";
 import {
   type ArtistProfile,
   LibraryCache,
   type LibraryTrack,
 } from "../library/cache.js";
+import { normalizeTag } from "../library/tags.js";
 import {
   ListenBrainzClient,
   ListenBrainzError,
@@ -27,7 +27,6 @@ export interface DiscoveryInput {
   tags: string[];
   seeds: TrackInput[];
   limit: number;
-  tag_level: "any" | "track" | "artist";
   signal?: AbortSignal | undefined;
 }
 
@@ -38,8 +37,8 @@ interface SeedArtist {
   found_in: "library" | "musicbrainz";
 }
 
-const weights = (tags: { name: string; count: number | null }[]) =>
-  new Map(tags.map((tag) => [normalizeTag(tag.name), tag.count ?? 1]));
+const weights = (tags: { name: string; count: number }[]) =>
+  new Map(tags.map((tag) => [normalizeTag(tag.name), tag.count]));
 
 /** Cosine similarity of two tag profiles, from 0 to 1. */
 function overlap(left: Map<string, number>, right: Map<string, number>) {
@@ -116,7 +115,7 @@ export class DiscoveryService {
     }
     // MusicBrainz is often busy: ask once for all, and keep what it returns.
     const due = [...outside.values()].filter(
-      ({ id }) => !cache.readLastfmLookup(cacheKey(id), this.now()),
+      ({ id }) => !cache.readTagLookup(cacheKey(id), this.now()),
     );
     if (due.length) {
       const deadline = AbortSignal.timeout(LOOKUP_DEADLINE_MS);
@@ -126,7 +125,7 @@ export class DiscoveryService {
           signal ? AbortSignal.any([signal, deadline]) : deadline,
         );
         for (const artist of due)
-          cache.saveLastfmLookup(
+          cache.saveTagLookup(
             artistLookup(artist, found.get(artist.id), this.now()),
           );
       } catch (error) {
@@ -139,7 +138,7 @@ export class DiscoveryService {
       }
     }
     for (const [key, { id, name }] of outside) {
-      const lookup = cache.readLastfmLookup(cacheKey(id), this.now());
+      const lookup = cache.readTagLookup(cacheKey(id), this.now());
       if (lookup && !lookup.notFound)
         artists.set(key, {
           name,
@@ -214,7 +213,7 @@ export class DiscoveryService {
         results.push(suggestion(track, tags, reason));
         return true;
       };
-      const filter = { tags, tag_level: input.tag_level, offset: 0 };
+      const filter = { tags, offset: 0 };
       if (artists.size) {
         const seedMbids = new Set(
           [...artists.values()].map((artist) => artist.mbid),
@@ -308,7 +307,7 @@ export class DiscoveryService {
         warnings,
         coverage: {
           library_synced_at: synced?.completedAt ?? null,
-          ...cache.lastfmCoverage(this.now()),
+          ...cache.tagCoverage(this.now()),
         },
         sources: [
           { name: "MusicBrainz", url: "https://musicbrainz.org" },

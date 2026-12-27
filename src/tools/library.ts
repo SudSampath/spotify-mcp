@@ -1,8 +1,8 @@
 import type { CallToolResult, McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import { normalizeTag } from "../lastfm/types.js";
 import type { LibraryCache, LibraryTrack } from "../library/cache.js";
 import { LibraryService } from "../library/sync.js";
+import { normalizeTag } from "../library/tags.js";
 import type { SpotifyClient } from "../spotify/client.js";
 import { runSpotifyTool } from "../spotify/session.js";
 
@@ -97,11 +97,10 @@ export function registerLibraryTools(
     "get_library",
     {
       description:
-        "Read the local Liked Songs cache. Genre (Spotify only), artist, community tag, release year, and added_after filters combine with AND. tag_level can restrict tag evidence to track or artist; use track evidence for tempo/rhythm hints. Results label tag sources (MusicBrainz artist tags, or Last.fm), stale tags, and Spotify URIs. Coverage describes the whole library, including empty and missing lookups. No network request is made. Use filters and pages rather than reading the whole library. Next: pass chosen URIs to create_playlist, or use discover_tracks to find more.",
+        "Read the local Liked Songs cache. Genre (Spotify only), artist, community tag, release year, and added_after filters combine with AND. Tags come from MusicBrainz and describe the artist, not the track. Results include Spotify URIs and mark stale tags. Coverage describes the whole library, including empty and missing lookups. No network request is made. Use filters and pages rather than reading the whole library. Next: pass chosen URIs to create_playlist, or use discover_tracks to find more.",
       inputSchema: z.strictObject({
         genre: textFilter,
         tag: textFilter,
-        tag_level: z.enum(["any", "track", "artist"]).optional(),
         artist: textFilter,
         year: z.number().int().min(0).max(9999).optional(),
         added_after: addedAfter,
@@ -132,7 +131,6 @@ export function registerLibraryTools(
           tag_coverage: data.tag_coverage,
           tag_sources: [
             { name: "MusicBrainz", url: "https://musicbrainz.org" },
-            { name: "Last.fm", url: "https://www.last.fm" },
           ],
         };
         const lines = data.tracks.map((track) =>

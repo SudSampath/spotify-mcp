@@ -33,7 +33,7 @@ async function main(): Promise<void> {
     try {
       print({
         event: "coverage",
-        coverage: cache.lastfmCoverage(),
+        coverage: cache.tagCoverage(),
         library_synced_at: cache.state()?.completedAt ?? null,
       });
     } finally {

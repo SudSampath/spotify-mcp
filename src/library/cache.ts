@@ -2,14 +2,9 @@ import { chmod, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { DatabaseSync, SQLInputValue } from "node:sqlite";
 import { CONFIG_DIRECTORY } from "../auth/config.js";
-import type {
-  LastfmDiscoveryCache,
-  LastfmLookup,
-  TagEvidence,
-} from "../lastfm/types.js";
-import { normalizeTag } from "../lastfm/types.js";
 import { PreviewStore } from "../playlist/store.js";
 import type { CatalogItem } from "../spotify/catalog.js";
+import { normalizeTag, type TagEvidence, type TagLookup } from "./tags.js";
 
 export interface CachedArtist {
   id: string;
@@ -33,7 +28,7 @@ export interface ArtistProfile {
   id: string;
   name: string;
   mbid: string | null;
-  tags: { name: string; count: number | null }[];
+  tags: { name: string; count: number }[];
 }
 export interface LibraryFilters {
   genre?: string | undefined;
@@ -46,7 +41,6 @@ export interface LibraryFilters {
   artist_id?: string | undefined;
   tag?: string | undefined;
   tags?: string[] | undefined;
-  tag_level?: "track" | "artist" | "any" | undefined;
 }
 
 function processAlive(pid: number): boolean {
@@ -101,6 +95,8 @@ export class LibraryCache {
           id INTEGER PRIMARY KEY CHECK (id = 1), omitted_samples INTEGER NOT NULL,
           field_seen INTEGER NOT NULL
         );
+        -- Named for the original tag source. They now hold MusicBrainz tags, and
+        -- keep their names so existing libraries need no migration.
         CREATE TABLE IF NOT EXISTS lastfm_lookups (
           cache_key TEXT PRIMARY KEY, level TEXT NOT NULL CHECK (level IN ('track', 'artist')),
           artist TEXT NOT NULL, title TEXT, tags TEXT NOT NULL, source_url TEXT NOT NULL,
@@ -109,14 +105,6 @@ export class LibraryCache {
         CREATE TABLE IF NOT EXISTS lastfm_artist_links (
           artist_id TEXT PRIMARY KEY REFERENCES artists(id) ON DELETE CASCADE,
           lookup_key TEXT NOT NULL REFERENCES lastfm_lookups(cache_key)
-        );
-        CREATE TABLE IF NOT EXISTS lastfm_track_links (
-          track_uri TEXT PRIMARY KEY REFERENCES tracks(uri) ON DELETE CASCADE,
-          lookup_key TEXT NOT NULL REFERENCES lastfm_lookups(cache_key)
-        );
-        CREATE TABLE IF NOT EXISTS lastfm_discovery (
-          cache_key TEXT PRIMARY KEY, candidates TEXT NOT NULL, source_url TEXT NOT NULL,
-          fetched_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
         );
       `);
       database.exec("BEGIN IMMEDIATE");
@@ -128,6 +116,13 @@ export class LibraryCache {
           database.exec(
             "ALTER TABLE lastfm_lookups ADD COLUMN allow_stale INTEGER NOT NULL DEFAULT 0",
           );
+        // Discard caches from the retired Last.fm source.
+        database.exec(`
+          DROP TABLE IF EXISTS lastfm_track_links;
+          DROP TABLE IF EXISTS lastfm_discovery;
+          DELETE FROM lastfm_artist_links WHERE lookup_key NOT LIKE 'musicbrainz:%';
+          DELETE FROM lastfm_lookups WHERE cache_key NOT LIKE 'musicbrainz:%';
+        `);
         database.exec("COMMIT");
       } catch (error) {
         database.exec("ROLLBACK");
@@ -318,7 +313,7 @@ export class LibraryCache {
     );
   }
 
-  readLastfmLookup(key: string, now = Date.now()): LastfmLookup | null {
+  readTagLookup(key: string, now = Date.now()): TagLookup | null {
     const row = this.database
       .prepare(
         "SELECT * FROM lastfm_lookups WHERE cache_key = ? AND expires_at > ?",
@@ -351,99 +346,6 @@ export class LibraryCache {
       }));
   }
 
-  deleteLastfmLookup(key: string): void {
-    this.transaction(() => {
-      this.database
-        .prepare("DELETE FROM lastfm_artist_links WHERE lookup_key = ?")
-        .run(key);
-      this.database
-        .prepare("DELETE FROM lastfm_track_links WHERE lookup_key = ?")
-        .run(key);
-      this.database
-        .prepare("DELETE FROM lastfm_lookups WHERE cache_key = ?")
-        .run(key);
-    });
-  }
-
-  lastfmStorageBytes(): number {
-    return Number(
-      this.database
-        .prepare(`SELECT
-      (SELECT COALESCE(SUM(length(CAST(tags AS BLOB)) + length(CAST(artist AS BLOB)) +
-        COALESCE(length(CAST(title AS BLOB)), 0) + length(CAST(source_url AS BLOB))), 0) FROM lastfm_lookups) +
-      (SELECT COALESCE(SUM(length(CAST(candidates AS BLOB)) + length(CAST(source_url AS BLOB))), 0)
-        FROM lastfm_discovery) AS bytes`)
-        .get()?.bytes ?? 0,
-    );
-  }
-
-  private checkLastfmSpace(
-    table: "lastfm_lookups" | "lastfm_discovery",
-    key: string,
-    bytes: number,
-  ): void {
-    const columns =
-      table === "lastfm_lookups"
-        ? ["tags", "artist", "title", "source_url"]
-        : ["candidates", "source_url"];
-    const expression = columns
-      .map((column) => `COALESCE(length(CAST(${column} AS BLOB)), 0)`)
-      .join(" + ");
-    const oldBytes = Number(
-      this.database
-        .prepare(
-          `SELECT ${expression} AS bytes FROM ${table} WHERE cache_key = ?`,
-        )
-        .get(key)?.bytes ?? 0,
-    );
-    if (this.lastfmStorageBytes() - oldBytes + bytes > 90_000_000)
-      throw new Error(
-        "Last.fm cache reached its 90 MB local budget. Stop enrichment and review retained data before continuing.",
-      );
-  }
-
-  readLastfmDiscovery(
-    key: string,
-    now = Date.now(),
-  ): LastfmDiscoveryCache | null {
-    const row = this.database
-      .prepare(
-        "SELECT * FROM lastfm_discovery WHERE cache_key = ? AND expires_at > ?",
-      )
-      .get(key, now);
-    return row
-      ? {
-          key,
-          candidates: JSON.parse(String(row.candidates)),
-          sourceUrl: String(row.source_url),
-          fetchedAt: Number(row.fetched_at),
-          expiresAt: Number(row.expires_at),
-        }
-      : null;
-  }
-
-  saveLastfmDiscovery(value: LastfmDiscoveryCache): void {
-    const candidates = JSON.stringify(value.candidates);
-    this.transaction(() => {
-      this.checkLastfmSpace(
-        "lastfm_discovery",
-        value.key,
-        Buffer.byteLength(candidates + value.sourceUrl),
-      );
-      this.database
-        .prepare(`INSERT INTO lastfm_discovery (cache_key, candidates, source_url, fetched_at, expires_at)
-        VALUES (?, ?, ?, ?, ?) ON CONFLICT(cache_key) DO UPDATE SET candidates = excluded.candidates,
-        source_url = excluded.source_url, fetched_at = excluded.fetched_at, expires_at = excluded.expires_at`)
-        .run(
-          value.key,
-          candidates,
-          value.sourceUrl,
-          value.fetchedAt,
-          value.expiresAt,
-        );
-    });
-  }
-
   identityTracks(): CatalogItem[] {
     const artists = new Map<string, string[]>();
     const rows = this.database
@@ -472,82 +374,56 @@ export class LibraryCache {
       }));
   }
 
-  private lookupFromRow(row: Record<string, unknown>): LastfmLookup {
+  private lookupFromRow(row: Record<string, unknown>): TagLookup {
     return {
       key: String(row.cache_key),
-      level: row.level === "track" ? "track" : "artist",
       artist: String(row.artist),
-      title: row.title === null ? null : String(row.title),
-      tags: JSON.parse(String(row.tags)) as LastfmLookup["tags"],
+      tags: JSON.parse(String(row.tags)) as TagLookup["tags"],
       sourceUrl: String(row.source_url),
       fetchedAt: Number(row.fetched_at),
       expiresAt: Number(row.expires_at),
       notFound: Number(row.not_found) === 1,
-      allowStale: Number(row.allow_stale) === 1,
     };
   }
 
-  saveLastfmLookup(lookup: LastfmLookup): void {
-    const tags = JSON.stringify(lookup.tags);
-    this.transaction(() => {
-      this.checkLastfmSpace(
-        "lastfm_lookups",
+  saveTagLookup(lookup: TagLookup): void {
+    this.database
+      .prepare(`INSERT INTO lastfm_lookups
+      (cache_key, level, artist, tags, source_url, fetched_at, expires_at, not_found, allow_stale)
+      VALUES (?, 'artist', ?, ?, ?, ?, ?, ?, 1) ON CONFLICT(cache_key) DO UPDATE SET
+      artist = excluded.artist, tags = excluded.tags, source_url = excluded.source_url,
+      fetched_at = excluded.fetched_at, expires_at = excluded.expires_at, not_found = excluded.not_found`)
+      .run(
         lookup.key,
-        Buffer.byteLength(
-          tags + lookup.artist + (lookup.title ?? "") + lookup.sourceUrl,
-        ),
+        lookup.artist,
+        JSON.stringify(lookup.tags),
+        lookup.sourceUrl,
+        lookup.fetchedAt,
+        lookup.expiresAt,
+        Number(lookup.notFound),
       );
-      this.database
-        .prepare(`INSERT INTO lastfm_lookups
-        (cache_key, level, artist, title, tags, source_url, fetched_at, expires_at, not_found, allow_stale)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(cache_key) DO UPDATE SET
-        artist = excluded.artist, title = excluded.title, tags = excluded.tags, source_url = excluded.source_url,
-        fetched_at = excluded.fetched_at, expires_at = excluded.expires_at, not_found = excluded.not_found, allow_stale = excluded.allow_stale`)
-        .run(
-          lookup.key,
-          lookup.level,
-          lookup.artist,
-          lookup.title,
-          tags,
-          lookup.sourceUrl,
-          lookup.fetchedAt,
-          lookup.expiresAt,
-          Number(lookup.notFound),
-          Number(lookup.allowStale === true),
-        );
-    });
   }
 
-  linkLastfmArtist(artistId: string, key: string): void {
+  linkArtistTags(artistId: string, key: string): void {
     this.database
       .prepare(`INSERT INTO lastfm_artist_links (artist_id, lookup_key) VALUES (?, ?)
       ON CONFLICT(artist_id) DO UPDATE SET lookup_key = excluded.lookup_key`)
       .run(artistId, key);
   }
 
-  linkLastfmTrack(uri: string, key: string): void {
-    this.database
-      .prepare(`INSERT INTO lastfm_track_links (track_uri, lookup_key) VALUES (?, ?)
-      ON CONFLICT(track_uri) DO UPDATE SET lookup_key = excluded.lookup_key`)
-      .run(uri, key);
-  }
-
   private tagsForTrack(uri: string, now: number): TagEvidence[] {
     const rows = this.database
-      .prepare(`SELECT DISTINCT l.* FROM lastfm_lookups l WHERE (l.expires_at > ? OR l.allow_stale = 1) AND
-      (l.cache_key IN (SELECT lookup_key FROM lastfm_track_links WHERE track_uri = ?)
-       OR l.cache_key IN (SELECT a.lookup_key FROM lastfm_artist_links a JOIN track_artists ta ON ta.artist_id = a.artist_id WHERE ta.track_uri = ?))
-      ORDER BY l.level DESC, l.fetched_at DESC`)
-      .all(now, uri, uri);
+      .prepare(`SELECT DISTINCT l.* FROM track_artists ta
+      JOIN lastfm_artist_links a ON a.artist_id = ta.artist_id
+      JOIN lastfm_lookups l ON l.cache_key = a.lookup_key
+      WHERE ta.track_uri = ? ORDER BY ta.position`)
+      .all(uri);
     return rows.flatMap((row) => {
       const lookup = this.lookupFromRow(row);
       return lookup.tags.map((tag) => ({
         ...tag,
-        // The lastfm_* tables also hold MusicBrainz lookups, marked by key.
-        source: lookup.key.startsWith("musicbrainz:")
-          ? ("MusicBrainz" as const)
-          : ("Last.fm" as const),
-        level: lookup.level,
+        source: "MusicBrainz" as const,
+        level: "artist" as const,
         source_url: lookup.sourceUrl,
         fetched_at: new Date(lookup.fetchedAt).toISOString(),
         expires_at: new Date(lookup.expiresAt).toISOString(),
@@ -556,67 +432,39 @@ export class LibraryCache {
     });
   }
 
-  lastfmCoverage(now = Date.now()) {
+  tagCoverage(now = Date.now()) {
     const tracks = this.database
-      .prepare(`SELECT t.uri, l.expires_at, l.allow_stale, json_array_length(l.tags) AS tag_count
-      FROM tracks t LEFT JOIN lastfm_track_links a ON a.track_uri = t.uri
-      LEFT JOIN lastfm_lookups l ON l.cache_key = a.lookup_key`)
-      .all();
+      .prepare(`SELECT COUNT(*) AS total, COALESCE(SUM(EXISTS (
+        SELECT 1 FROM track_artists ta JOIN lastfm_artist_links a ON a.artist_id = ta.artist_id
+        JOIN lastfm_lookups l ON l.cache_key = a.lookup_key
+        WHERE ta.track_uri = t.uri AND json_array_length(l.tags) > 0)), 0) AS tagged FROM tracks t`)
+      .get();
     const artists = this.database
-      .prepare(`SELECT DISTINCT ar.id, l.expires_at, l.allow_stale, json_array_length(l.tags) AS tag_count
-      FROM artists ar JOIN track_artists ta ON ta.artist_id = ar.id
-      LEFT JOIN lastfm_artist_links a ON a.artist_id = ar.id LEFT JOIN lastfm_lookups l ON l.cache_key = a.lookup_key`)
-      .all();
-    const associations = this.database
-      .prepare(`SELECT ta.track_uri AS uri, l.expires_at, l.allow_stale, json_array_length(l.tags) AS tag_count
-      FROM track_artists ta JOIN lastfm_artist_links a ON a.artist_id = ta.artist_id
-      JOIN lastfm_lookups l ON l.cache_key = a.lookup_key`)
-      .all();
-    const summary = (rows: Record<string, unknown>[]) => {
-      const recorded = rows.filter((row) => row.expires_at !== null);
-      return {
-        total: rows.length,
-        recorded: recorded.length,
-        fresh: recorded.filter((row) => Number(row.expires_at) > now).length,
-        stale: recorded.filter((row) => Number(row.expires_at) <= now).length,
-        empty: recorded.filter((row) => Number(row.tag_count) === 0).length,
-        unprocessed: rows.length - recorded.length,
-      };
-    };
-    const tagged = (rows: Record<string, unknown>[], fresh: boolean) =>
-      new Set(
-        rows
-          .filter(
-            (row) =>
-              row.expires_at !== null &&
-              Number(row.tag_count) > 0 &&
-              (fresh
-                ? Number(row.expires_at) > now
-                : Number(row.expires_at) <= now &&
-                  Number(row.allow_stale) === 1),
-          )
-          .map((row) => String(row.uri)),
-      );
-    const freshTrack = tagged(tracks, true),
-      staleTrack = tagged(tracks, false);
-    const freshArtist = tagged(associations, true),
-      staleArtist = tagged(associations, false);
-    const trackCount = new Set([...freshTrack, ...staleTrack]).size;
-    const artistCount = new Set([...freshArtist, ...staleArtist]).size;
-    const percent = (count: number) =>
-      tracks.length ? Math.round((count / tracks.length) * 1000) / 10 : 0;
+      .prepare(`SELECT COUNT(*) AS total, COUNT(l.cache_key) AS recorded,
+        COALESCE(SUM(json_array_length(l.tags) > 0), 0) AS tagged,
+        COALESCE(SUM(l.not_found), 0) AS not_found,
+        COALESCE(SUM(l.expires_at <= ?), 0) AS stale
+      FROM (SELECT DISTINCT artist_id FROM track_artists) ar
+      LEFT JOIN lastfm_artist_links a ON a.artist_id = ar.artist_id
+      LEFT JOIN lastfm_lookups l ON l.cache_key = a.lookup_key`)
+      .get(now);
+    const total = Number(tracks?.total ?? 0);
+    const tagged = Number(tracks?.tagged ?? 0);
+    const recorded = Number(artists?.recorded ?? 0);
     return {
-      total_tracks: tracks.length,
-      tracks_with_track_tags: trackCount,
-      tracks_with_artist_tags: artistCount,
-      tracks_with_fresh_track_tags: freshTrack.size,
-      tracks_with_stale_track_tags: staleTrack.size,
-      tracks_with_fresh_artist_tags: freshArtist.size,
-      tracks_with_stale_artist_tags: staleArtist.size,
-      track_tag_coverage_percent: percent(trackCount),
-      artist_tag_coverage_percent: percent(artistCount),
-      track_lookups: summary(tracks),
-      artist_lookups: summary(artists),
+      total_tracks: total,
+      tracks_with_artist_tags: tagged,
+      artist_tag_coverage_percent: total
+        ? Math.round((tagged / total) * 1_000) / 10
+        : 0,
+      artists: {
+        total: Number(artists?.total ?? 0),
+        recorded,
+        tagged: Number(artists?.tagged ?? 0),
+        not_found: Number(artists?.not_found ?? 0),
+        stale: Number(artists?.stale ?? 0),
+        unprocessed: Number(artists?.total ?? 0) - recorded,
+      },
     };
   }
 
@@ -638,19 +486,11 @@ export class LibraryCache {
     }
     for (const filterTag of filters.tags ??
       (filters.tag ? [filters.tag] : [])) {
-      const branches: string[] = [];
-      if (filters.tag_level !== "artist") {
-        branches.push(`EXISTS (SELECT 1 FROM lastfm_track_links a JOIN lastfm_lookups l ON l.cache_key = a.lookup_key,
-          json_each(l.tags) tag WHERE a.track_uri = t.uri AND (l.expires_at > ? OR l.allow_stale = 1) AND instr(json_extract(tag.value, '$.normalized'), ?) > 0)`);
-        values.push(now, normalizeTag(filterTag));
-      }
-      if (filters.tag_level !== "track") {
-        branches.push(`EXISTS (SELECT 1 FROM track_artists ta JOIN lastfm_artist_links a ON a.artist_id = ta.artist_id
-          JOIN lastfm_lookups l ON l.cache_key = a.lookup_key, json_each(l.tags) tag
-          WHERE ta.track_uri = t.uri AND (l.expires_at > ? OR l.allow_stale = 1) AND instr(json_extract(tag.value, '$.normalized'), ?) > 0)`);
-        values.push(now, normalizeTag(filterTag));
-      }
-      conditions.push(`(${branches.join(" OR ")})`);
+      conditions.push(`EXISTS (SELECT 1 FROM track_artists ta
+        JOIN lastfm_artist_links a ON a.artist_id = ta.artist_id
+        JOIN lastfm_lookups l ON l.cache_key = a.lookup_key, json_each(l.tags) tag
+        WHERE ta.track_uri = t.uri AND instr(json_extract(tag.value, '$.normalized'), ?) > 0)`);
+      values.push(normalizeTag(filterTag));
     }
     if (filters.genre) {
       conditions.push(`EXISTS (SELECT 1 FROM track_artists ta JOIN artists a ON a.id = ta.artist_id,

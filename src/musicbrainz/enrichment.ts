@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
-import { type LastfmLookup, normalizeTag } from "../lastfm/types.js";
 import { LibraryCache } from "../library/cache.js";
+import { normalizeTag, type TagLookup } from "../library/tags.js";
 import {
   LINK_BATCH,
   type MusicBrainzArtist,
@@ -43,7 +43,7 @@ export async function tagLibraryArtists(
     acquired = true;
     const artists = cache.enrichmentArtists();
     const due = artists.filter(
-      (artist) => !cache.readLastfmLookup(cacheKey(artist.id), now()),
+      (artist) => !cache.readTagLookup(cacheKey(artist.id), now()),
     );
     const outcomes = { tagged: 0, untagged: 0, not_found: 0 };
     for (let index = 0; index < due.length; index += LINK_BATCH) {
@@ -58,8 +58,8 @@ export async function tagLibraryArtists(
         const tags = match?.tags ?? [];
         outcomes[match ? (tags.length ? "tagged" : "untagged") : "not_found"]++;
         const lookup = artistLookup(artist, match, fetchedAt);
-        cache.saveLastfmLookup(lookup);
-        cache.linkLastfmArtist(artist.id, lookup.key);
+        cache.saveTagLookup(lookup);
+        cache.linkArtistTags(artist.id, lookup.key);
       }
       options.onProgress?.({
         processed: artists.length - due.length + index + batch.length,
@@ -73,7 +73,7 @@ export async function tagLibraryArtists(
       already_fresh: artists.length - due.length,
       looked_up: outcomes,
       requests_made: client.requests,
-      coverage: cache.lastfmCoverage(now()),
+      coverage: cache.tagCoverage(now()),
     };
   } finally {
     if (acquired) cache.releaseSync(owner);
@@ -90,13 +90,11 @@ export function artistLookup(
   artist: { id: string; name: string },
   match: MusicBrainzArtist | undefined,
   fetchedAt: number,
-): LastfmLookup {
+): TagLookup {
   const tags = match?.tags ?? [];
   return {
     key: cacheKey(artist.id),
-    level: "artist",
     artist: artist.name,
-    title: null,
     tags: tags.map((tag) => ({
       ...tag,
       normalized: normalizeTag(tag.name),
@@ -108,6 +106,5 @@ export function artistLookup(
     fetchedAt,
     expiresAt: fetchedAt + (tags.length ? POSITIVE_TTL : EMPTY_TTL),
     notFound: !match,
-    allowStale: true,
   };
 }

@@ -12,14 +12,12 @@
     "build": "tsc -p tsconfig.build.json",
     "start": "node dist/index.js",
     "auth": "pnpm build && node dist/auth/cli.js",
-    "lastfm:configure": "pnpm build && node dist/lastfm/configure.js",
     "typecheck": "tsc --noEmit",
     "lint": "biome check .",
     "format": "biome check --write .",
     "test": "pnpm build && vitest run",
     "check": "pnpm lint && pnpm typecheck && pnpm test",
-    "enrich:all": "pnpm build && node dist/musicbrainz/enrich-all-cli.js",
-    "enrich:lastfm": "pnpm build && node dist/lastfm/enrich-all-cli.js"
+    "enrich:all": "pnpm build && node dist/musicbrainz/enrich-all-cli.js"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "2.4.0",

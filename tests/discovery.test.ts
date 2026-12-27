@@ -40,7 +40,6 @@ const discover = (input: object) =>
     tags: [],
     seeds: [],
     limit: 10,
-    tag_level: "any",
     ...input,
   });
 
@@ -51,11 +50,9 @@ async function seed(songsEach = 2) {
     const songs = [funk, fusion, metal, untagged].flatMap((value, position) => {
       cache.saveArtist({ id: value.id, name: value.name, genres: [] });
       const key = `musicbrainz:artist:${value.id}`;
-      cache.saveLastfmLookup({
+      cache.saveTagLookup({
         key,
-        level: "artist",
         artist: value.name,
-        title: null,
         tags: Object.entries(value.tags).map(([name, count]) => ({
           name,
           normalized: name,
@@ -67,7 +64,7 @@ async function seed(songsEach = 2) {
         expiresAt: Date.now() + 60_000,
         notFound: false,
       });
-      cache.linkLastfmArtist(value.id, key);
+      cache.linkArtistTags(value.id, key);
       return Array.from({ length: songsEach }, (_, index) =>
         likedSong((position + 1) * 10 + index + 1, { artists: [value] }),
       );
@@ -95,7 +92,7 @@ beforeEach(async () => {
   spotifyFetch = vi.fn<Fetch>().mockRejectedValue(new Error("Unexpected"));
   musicbrainzFetch = vi.fn<Fetch>().mockRejectedValue(new Error("Unexpected"));
   listenbrainzFetch = vi.fn<Fetch>(async () => similar());
-  // Any client that isn't injected here, such as Last.fm, would use this.
+  // Any client that isn't injected here would use this.
   globalFetch = vi.fn<Fetch>().mockRejectedValue(new Error("Unexpected"));
   vi.stubGlobal("fetch", globalFetch);
   discovery = new DiscoveryService(
@@ -262,15 +259,15 @@ describe("Track discovery", () => {
         ],
         null,
       );
-      const source = cache.readLastfmLookup(`musicbrainz:artist:${funk.id}`);
+      const source = cache.readTagLookup(`musicbrainz:artist:${funk.id}`);
       if (!source) throw new Error("Missing fixture");
       const key = `musicbrainz:artist:${twin.id}`;
-      cache.saveLastfmLookup({
+      cache.saveTagLookup({
         ...source,
         key,
         sourceUrl: `https://musicbrainz.org/artist/${mbid(5)}`,
       });
-      cache.linkLastfmArtist(twin.id, key);
+      cache.linkArtistTags(twin.id, key);
     } finally {
       cache.close();
     }
@@ -367,7 +364,7 @@ describe("Track discovery", () => {
     ]);
     const cache = await openCache();
     try {
-      expect(cache.readLastfmLookup(`musicbrainz:artist:${id}`)).toBeNull();
+      expect(cache.readTagLookup(`musicbrainz:artist:${id}`)).toBeNull();
     } finally {
       cache.close();
     }

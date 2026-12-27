@@ -1,6 +1,9 @@
+import { execFile } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LibraryCache } from "../src/library/cache.js";
 import { MusicBrainzClient } from "../src/musicbrainz/client.js";
@@ -100,7 +103,13 @@ describe("MusicBrainz artist tagging", () => {
       looked_up: { tagged: 1, untagged: 0, not_found: 1 },
       coverage: {
         tracks_with_artist_tags: 1,
-        artist_lookups: { total: 2, recorded: 2, unprocessed: 0 },
+        artists: {
+          total: 2,
+          recorded: 2,
+          tagged: 1,
+          not_found: 1,
+          unprocessed: 0,
+        },
       },
     });
   });
@@ -128,9 +137,6 @@ describe("MusicBrainz artist tagging", () => {
         );
       for (const missing of ["wrong", "disputed"])
         expect(cache.query({ ...filter, tag: missing }, now).total).toBe(0);
-      expect(
-        cache.query({ ...filter, tag: "funk", tag_level: "track" }, now).total,
-      ).toBe(0);
       const later = cache.query({ ...filter, tag: "funk" }, now + 91 * DAY);
       expect(later.tracks[0]?.tags[0]?.stale).toBe(true);
     } finally {
@@ -178,6 +184,58 @@ describe("MusicBrainz artist tagging", () => {
   it("Given an unsynced library, then it asks for a sync without any request", async () => {
     expect(await tag()).toMatchObject({ status: "needs_sync" });
     expect(fetch).not.toHaveBeenCalled();
+  });
+});
+
+describe("Retired Last.fm data", () => {
+  it("Given a library with old Last.fm tags, when opened, then they are dropped and MusicBrainz tags stay", async () => {
+    await seed();
+    await tag();
+    const path = join(directory, "library.sqlite");
+    const { DatabaseSync } = await import("node:sqlite");
+    const old = new DatabaseSync(path);
+    old.exec(`
+      INSERT INTO lastfm_lookups (cache_key, level, artist, tags, source_url, fetched_at, expires_at, not_found)
+        VALUES ('lastfm:artist:x', 'artist', 'Old', '[{"name":"old","normalized":"old"}]', 'https://www.last.fm', 1, 2, 0);
+      UPDATE lastfm_artist_links SET lookup_key = 'lastfm:artist:x' WHERE artist_id = '${rockArtist.id}';
+      CREATE TABLE lastfm_track_links (track_uri TEXT PRIMARY KEY, lookup_key TEXT REFERENCES lastfm_lookups(cache_key));
+      INSERT INTO lastfm_track_links VALUES ('spotify:track:x', 'lastfm:artist:x');
+    `);
+    old.close();
+    const cache = await openCache();
+    try {
+      const filter = { limit: 10, offset: 0 };
+      expect(cache.query({ ...filter, tag: "old" }, now).total).toBe(0);
+      expect(cache.query({ ...filter, tag: "funk" }, now).total).toBe(1);
+      expect(cache.count()).toBe(2);
+    } finally {
+      cache.close();
+    }
+  });
+});
+
+describe("Tagging command", () => {
+  const cli = fileURLToPath(
+    new URL("../dist/musicbrainz/enrich-all-cli.js", import.meta.url),
+  );
+  const run = (...args: string[]) =>
+    promisify(execFile)(process.execPath, [cli, ...args]);
+
+  it("Given --status, then it prints saved coverage", async () => {
+    await seed();
+    await tag();
+    const { stdout } = await run("--status", "--data-dir", directory);
+    expect(JSON.parse(stdout)).toMatchObject({
+      event: "coverage",
+      coverage: { total_tracks: 2, artist_tag_coverage_percent: 50 },
+    });
+  });
+
+  it("Given an unknown option, then it fails without echoing it", async () => {
+    await expect(run("--private-value")).rejects.toMatchObject({
+      code: 1,
+      stderr: expect.not.stringContaining("private-value"),
+    });
   });
 });
 
