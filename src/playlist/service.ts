@@ -6,6 +6,7 @@ import {
   SpotifyConfigError,
 } from "../auth/errors.js";
 import { LibraryCache } from "../library/cache.js";
+import { trackIdentity } from "../spotify/catalog.js";
 import { SpotifyApiError, type SpotifyClient } from "../spotify/client.js";
 import type {
   CommitResult,
@@ -36,6 +37,34 @@ const trackSchema = z.object({
   is_local: z.boolean().optional(),
   is_playable: z.boolean().optional(),
 });
+const playlistItemSchema = z.object({
+  is_local: z.boolean().optional(),
+  item: z.object({
+    type: z.literal("track"),
+    uri: z.string().regex(uriPattern),
+    name: z.string(),
+    artists: z.array(z.object({ name: z.string() })).min(1),
+    album: z.object({ release_date: z.string().nullish() }).optional(),
+  }),
+});
+const itemPageSchema = z.object({
+  items: z.array(z.unknown()),
+  total: z.number().int().nonnegative(),
+  next: z.string().nullable(),
+});
+const ITEM_PAGE = 100;
+const ITEM_FIELDS =
+  "total,next,items(is_local,item(type,uri,name,artists(name),album(release_date)))";
+const UNREADABLE =
+  "Spotify only allows reading songs in playlists you own or collaborate on. This isn't one of them.";
+
+export interface PlaylistTrack {
+  uri: string;
+  name: string;
+  artists: string[];
+  year: number | null;
+}
+
 const playlistUrl = (id: string) => `https://open.spotify.com/playlist/${id}`;
 type Options = {
   signal?: AbortSignal | undefined;
@@ -160,17 +189,131 @@ export class PlaylistService {
     };
   }
 
+  /** Rejects playlists Spotify won't share instead of reporting them empty. */
+  private async readable(id: string, signal?: AbortSignal) {
+    const account = await this.account(signal);
+    const playlist = playlistSchema.parse(
+      await this.client.request(`/playlists/${id}`, { signal }),
+    );
+    if (playlist.owner.id !== account && !playlist.collaborative)
+      throw new Error(UNREADABLE);
+    return playlist;
+  }
+
+  private async page(
+    id: string,
+    limit: number,
+    offset: number,
+    signal?: AbortSignal,
+  ) {
+    let body: unknown;
+    try {
+      body = await this.client.request(
+        `/playlists/${id}/items?${new URLSearchParams({ limit: String(limit), offset: String(offset), fields: ITEM_FIELDS })}`,
+        { signal },
+      );
+    } catch (error) {
+      if (error instanceof SpotifyApiError && error.status === 403)
+        throw new Error(UNREADABLE);
+      throw error;
+    }
+    const page = itemPageSchema.parse(body);
+    const tracks = page.items.flatMap((value): PlaylistTrack[] => {
+      const parsed = playlistItemSchema.safeParse(value);
+      // Podcasts, local files and removed songs have no usable track.
+      if (!parsed.success || parsed.data.is_local) return [];
+      const { uri, name, artists, album } = parsed.data.item;
+      const year = album?.release_date?.match(/^\d{4}/)?.[0];
+      return [
+        {
+          uri,
+          name,
+          artists: artists.map((artist) => artist.name),
+          year: year ? Number(year) : null,
+        },
+      ];
+    });
+    return {
+      tracks,
+      total: page.total,
+      skipped: page.items.length - tracks.length,
+      next_offset:
+        page.next && page.items.length ? offset + page.items.length : null,
+    };
+  }
+
+  /** Reads one page, marking songs that are also in Liked Songs. */
+  async tracks(
+    id: string,
+    limit = ITEM_PAGE,
+    offset = 0,
+    signal?: AbortSignal,
+  ) {
+    const playlist = await this.readable(id, signal);
+    const page = await this.page(id, limit, offset, signal);
+    const cache = await this.openCache();
+    try {
+      return {
+        playlist: { id, name: playlist.name, url: playlistUrl(id) },
+        ...page,
+        limit,
+        offset,
+        tracks: page.tracks.map((track) => ({
+          ...track,
+          liked: cache.hasTrack(track.uri),
+        })),
+      };
+    } finally {
+      cache.close();
+    }
+  }
+
+  /** Reads every song in a playlist, in playlist order. */
+  async allTracks(id: string, signal?: AbortSignal) {
+    const { name } = await this.readable(id, signal);
+    return { name, tracks: await this.contents(id, signal) };
+  }
+
+  private async contents(id: string, signal?: AbortSignal) {
+    const tracks: PlaylistTrack[] = [];
+    let offset: number | null = 0;
+    while (offset !== null) {
+      const page = await this.page(id, ITEM_PAGE, offset, signal);
+      tracks.push(...page.tracks);
+      offset = page.next_offset;
+    }
+    return tracks;
+  }
+
   async preview(input: PreviewInput, options: Options = {}) {
     const account = await this.account(options.signal);
     const target = input.playlist_id
       ? await this.editable(input.playlist_id, account, options.signal)
       : null;
+    const present = target
+      ? await this.contents(target.id, options.signal)
+      : [];
+    const songKey = (track: { name: string; artists: string[] }) =>
+      trackIdentity({ artist: track.artists[0] ?? "", title: track.name });
+    const presentUris = new Set(present.map((track) => track.uri));
+    const presentSongs = new Set(present.map(songKey));
     const cache = await this.openCache();
     try {
       const identities = new Map(
         cache.identityTracks().map((track) => [track.uri, track]),
       );
       const tracks: PreviewTrack[] = [];
+      const alreadyPresent: PlaylistPreview["already_present"] = [];
+      const accept = (index: number, track: PreviewTrack) => {
+        const { uri, name, artists } = track;
+        const reason = presentUris.has(uri)
+          ? "same_track"
+          : presentSongs.has(songKey(track))
+            ? "same_song_other_release"
+            : null;
+        if (reason) alreadyPresent.push({ index, uri, name, artists, reason });
+        else tracks.push(track);
+      };
       const invalid: PlaylistPreview["invalid"] = [];
       const duplicates: PlaylistPreview["duplicates"] = [];
       const seen = new Map<string, number>();
@@ -190,7 +333,7 @@ export class PlaylistService {
         seen.set(uri, index);
         const local = identities.get(uri);
         if (local)
-          tracks.push({
+          accept(index, {
             uri,
             name: local.name,
             artists: local.artists,
@@ -216,7 +359,7 @@ export class PlaylistService {
               });
               continue;
             }
-            tracks.push({
+            accept(index, {
               uri,
               name: parsed.data.name,
               artists: parsed.data.artists.map((artist) => artist.name),
@@ -242,6 +385,7 @@ export class PlaylistService {
         playlist_url: target ? playlistUrl(target.id) : null,
         tracks,
         duplicates,
+        already_present: alreadyPresent,
         invalid,
         created_at: now,
         expires_at: now + 30 * 60 * 1000,
@@ -267,7 +411,7 @@ export class PlaylistService {
               "The library has not been synced; membership labels may be incomplete.",
             ],
         message:
-          "No Spotify changes were made. Show this exact preview and wait for explicit user approval before calling commit_playlist. The token is single-use and expires in 30 minutes. Existing playlist items are preserved; deduplication applies within this request.",
+          "No Spotify changes were made. Show this exact preview and wait for explicit user approval before calling commit_playlist. The token is single-use and expires in 30 minutes. Existing playlist items are preserved, and songs listed in already_present will not be added again.",
       };
     } finally {
       cache.close();

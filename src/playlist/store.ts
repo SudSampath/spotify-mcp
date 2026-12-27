@@ -18,6 +18,13 @@ export interface PlaylistPreview {
   playlist_url: string | null;
   tracks: PreviewTrack[];
   duplicates: { index: number; uri: string; first_index: number }[];
+  already_present: {
+    index: number;
+    uri: string;
+    name: string;
+    artists: string[];
+    reason: "same_track" | "same_song_other_release";
+  }[];
   invalid: { index: number; uri: string; reason: string }[];
   created_at: number;
   expires_at: number;

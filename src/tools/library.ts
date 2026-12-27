@@ -12,7 +12,7 @@ const addedAfter = z
   .transform((value) => new Date(value).toISOString())
   .optional();
 
-function short(value: string, length: number): string {
+export function short(value: string, length: number): string {
   const text = value.replace(/\s+/g, " ").trim();
   return text.length > length ? `${text.slice(0, length - 1)}…` : text;
 }

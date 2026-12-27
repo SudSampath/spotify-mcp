@@ -6,6 +6,7 @@ import { DiscoveryService } from "../src/discovery/service.js";
 import { LibraryCache } from "../src/library/cache.js";
 import { ListenBrainzClient } from "../src/listenbrainz/client.js";
 import { MusicBrainzClient } from "../src/musicbrainz/client.js";
+import { PlaylistService } from "../src/playlist/service.js";
 import { CatalogService } from "../src/spotify/catalog.js";
 import { SpotifyClient } from "../src/spotify/client.js";
 import { likedSong } from "./fixtures/library.js";
@@ -282,6 +283,57 @@ describe("Track discovery", () => {
     expect(result.results.at(-1)).toMatchObject({
       shared_tags: ["funk", "jazz"],
     });
+  });
+
+  it("Given a playlist, then its most frequent artists are the examples and its songs are left out", async () => {
+    await seed(3);
+    const playlistId = "P".repeat(22);
+    const entry = (name: string, title: string, index: number) => ({
+      item: {
+        type: "track",
+        uri: `spotify:track:${String(index).padStart(22, "0")}`,
+        name: title,
+        artists: [{ name }],
+      },
+    });
+    spotifyFetch.mockImplementation(async (url) => {
+      const { pathname } = new URL(String(url));
+      if (pathname === "/v1/me") return Response.json({ id: "owner" });
+      if (pathname.endsWith("/items"))
+        return Response.json({
+          items: [
+            entry("Metal Artist", "Other Metal", 1),
+            entry("Funk Artist", "Synthetic Song 11", 2),
+            entry("Funk Artist", "Synthetic Song 12", 3),
+          ],
+          total: 3,
+          next: null,
+        });
+      return Response.json({
+        id: playlistId,
+        name: "Peloton",
+        owner: { id: "owner" },
+      });
+    });
+    const spotify = new SpotifyClient({
+      fetch: spotifyFetch,
+      getAccessToken: async () => "synthetic-token",
+    });
+    discovery = new DiscoveryService(new CatalogService(spotify), {
+      listenbrainz: new ListenBrainzClient({ fetch: listenbrainzFetch }),
+      openCache,
+      playlists: new PlaylistService(spotify, openCache),
+    });
+    const result = await discover({ playlist_id: playlistId });
+    expect(result.playlist).toEqual({ name: "Peloton", tracks_left_out: 3 });
+    expect(result.seeds.map((value) => value.artist)).toEqual([
+      "Funk Artist",
+      "Metal Artist",
+    ]);
+    const titles = result.results.map((track) => track.title);
+    expect(titles).toContain("Synthetic Song 13");
+    expect(titles).not.toContain("Synthetic Song 11");
+    expect(titles).not.toContain("Synthetic Song 12");
   });
 
   it("Given an example artist outside the library, then it finds their tags through their Spotify link", async () => {

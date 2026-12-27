@@ -1,12 +1,11 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
-import type { LibraryCache } from "../library/cache.js";
-import { PlaylistService } from "../playlist/service.js";
-import type { SpotifyClient } from "../spotify/client.js";
+import type { PlaylistService } from "../playlist/service.js";
 import { runSpotifyTool } from "../spotify/session.js";
+import { short } from "./library.js";
 
 const uris = z.array(z.string().max(2048)).min(1).max(500);
-const playlistId = z.string().regex(/^[A-Za-z0-9]{22}$/);
+export const playlistId = z.string().regex(/^[A-Za-z0-9]{22}$/);
 const readOnly = {
   readOnlyHint: true,
   destructiveHint: false,
@@ -15,10 +14,8 @@ const readOnly = {
 
 export function registerPlaylistTools(
   server: McpServer,
-  client: SpotifyClient,
-  openCache?: () => Promise<LibraryCache>,
+  playlists: PlaylistService,
 ): void {
-  const playlists = new PlaylistService(client, openCache);
   server.registerTool(
     "list_playlists",
     {
@@ -40,6 +37,46 @@ export function registerPlaylistTools(
         return {
           content: [{ type: "text", text: JSON.stringify(data) }],
           structuredContent: data,
+        };
+      }),
+  );
+  server.registerTool(
+    "get_playlist_tracks",
+    {
+      description:
+        "Read songs in a playlist the user owns or collaborates on, in playlist order, one compact line each: artist – title – year – liked (only if in Liked Songs) – uri. Find the ID with list_playlists, and page with limit/offset until next_offset is null. Spotify does not allow reading other people's playlists.",
+      inputSchema: z.strictObject({
+        playlist_id: playlistId,
+        limit: z.number().int().min(1).max(100).default(100),
+        offset: z.number().int().min(0).max(100_000).default(0),
+      }),
+      annotations: readOnly,
+    },
+    (input, context) =>
+      runSpotifyTool(async () => {
+        const { tracks, ...page } = await playlists.tracks(
+          input.playlist_id,
+          input.limit,
+          input.offset,
+          context.mcpReq.signal,
+        );
+        const lines = tracks.map((track) =>
+          [
+            short(track.artists.join(", "), 40),
+            short(track.name, 60),
+            track.year ?? "?",
+            ...(track.liked ? ["liked"] : []),
+            track.uri,
+          ].join(" – "),
+        );
+        return {
+          content: [
+            {
+              type: "text",
+              text: `${page.playlist.name}: total=${page.total} offset=${page.offset} returned=${tracks.length} skipped=${page.skipped} next_offset=${page.next_offset ?? "none"}\n${lines.join("\n")}`,
+            },
+          ],
+          structuredContent: { ...page, returned: tracks.length },
         };
       }),
   );
@@ -71,7 +108,7 @@ export function registerPlaylistTools(
     "add_to_playlist",
     {
       description:
-        "PREVIEW ONLY: prepare additions to an owned or collaborative playlist. Does not write to Spotify. Validates the target and tracks and preserves input order; deduplicates this request, not existing playlist contents. Show the preview and obtain explicit user approval before commit_playlist performs the write.",
+        "PREVIEW ONLY: prepare additions to an owned or collaborative playlist. Does not write to Spotify. Validates the target and tracks and preserves input order. Songs already in the playlist, including other releases of the same song, are listed in already_present and left out. Show the preview and obtain explicit user approval before commit_playlist performs the write.",
       inputSchema: z.strictObject({ playlist_id: playlistId, uris }),
       annotations: readOnly,
     },

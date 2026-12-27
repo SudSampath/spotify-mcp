@@ -37,6 +37,23 @@ const playlist = (options: Record<string, unknown> = {}) => ({
   ...options,
 });
 
+let contents: unknown[] = [];
+const inPlaylist = (index: number, options = {}) => ({
+  is_local: false,
+  item: catalogTrack(index, options),
+});
+/** Serves the playlist's contents by limit and offset, like Spotify. */
+function itemPage(input: string) {
+  const { searchParams } = new URL(input);
+  const offset = Number(searchParams.get("offset"));
+  const end = offset + Number(searchParams.get("limit"));
+  return Response.json({
+    items: contents.slice(offset, end),
+    total: contents.length,
+    next: end < contents.length ? "https://api.spotify.com/v1/next" : null,
+  });
+}
+
 async function connect() {
   server = createServer(spotify, openCache);
   client = new Client({ name: "synthetic-playlist-tests", version: "1.0.0" });
@@ -72,6 +89,7 @@ async function seed(count = 2) {
 
 beforeEach(async () => {
   directory = await mkdtemp(join(tmpdir(), "spotify-mcp-playlists-"));
+  contents = [];
   fetch = vi.fn<typeof globalThis.fetch>();
   fetch.mockImplementation(async (input, options) => {
     const path = new URL(String(input)).pathname;
@@ -83,7 +101,9 @@ beforeEach(async () => {
     if (path === `/v1/playlists/${playlistId}`)
       return Response.json(playlist());
     if (path === `/v1/playlists/${playlistId}/items`)
-      return Response.json({ snapshot_id: "synthetic-snapshot" });
+      return options?.method === "POST"
+        ? Response.json({ snapshot_id: "synthetic-snapshot" })
+        : itemPage(String(input));
     const track = path.match(/^\/v1\/tracks\/([A-Za-z0-9]{22})$/)?.[1];
     if (track) return Response.json(catalogTrack(Number.parseInt(track, 36)));
     throw new Error("Unexpected synthetic playlist endpoint");
@@ -721,5 +741,87 @@ describe("Playlist listing and additions", () => {
     expect(creates()).toHaveLength(1);
     expect(additions()).toHaveLength(1);
     expect(body(additions()[0]).uris).toEqual([uri(1), uri(9)]);
+  });
+});
+
+describe("Playlist contents", () => {
+  const read = (args = {}) =>
+    call("get_playlist_tracks", { playlist_id: playlistId, ...args });
+  const text = (response: unknown) =>
+    (response as { content: { text: string }[] }).content[0]?.text ?? "";
+
+  it("Given an owned playlist with 250 tracks, when paged, then returns all of them in order with URIs and marks liked songs", async () => {
+    contents = Array.from({ length: 250 }, (_, index) => inPlaylist(index + 1));
+    const lines: string[] = [];
+    let offset: unknown = 0;
+    while (offset !== null) {
+      const { response, data } = await read({ offset });
+      lines.push(...text(response).split("\n").slice(1));
+      offset = data?.next_offset;
+    }
+    expect(lines.map((line) => line.split(" – ").at(-1))).toEqual(uriList(250));
+    expect(lines.filter((line) => line.includes(" – liked – "))).toHaveLength(
+      2,
+    );
+    expect(writes()).toEqual([]);
+  });
+
+  it("Given podcasts, local files and removed songs, then skips and counts them", async () => {
+    contents = [
+      inPlaylist(1),
+      { is_local: true, item: catalogTrack(2) },
+      { is_local: false, item: null },
+      { is_local: false, item: { ...catalogTrack(3), type: "episode" } },
+    ];
+    expect((await read()).data).toMatchObject({
+      total: 4,
+      returned: 1,
+      skipped: 3,
+    });
+  });
+
+  it("Given a playlist the user can't read, then says so instead of returning nothing", async () => {
+    fetch.mockImplementation(async (input) =>
+      Response.json(
+        new URL(String(input)).pathname === "/v1/me"
+          ? { id: accountId }
+          : playlist({ owner: { id: "someone-else" } }),
+      ),
+    );
+    const { response } = await read();
+    expect(response.isError).toBe(true);
+    expect(text(response)).toContain("only allows reading songs in playlists");
+  });
+
+  it("Given additions already in the playlist, then lists them and commits only new songs", async () => {
+    contents = [
+      ...Array.from({ length: 120 }, (_, index) =>
+        inPlaylist(index + 1, { name: `Song ${index + 1}` }),
+      ),
+      inPlaylist(900, { name: "Old Song - 2011 Remaster" }),
+    ];
+    const default_ = fetch.getMockImplementation();
+    fetch.mockImplementation(async (input, options) =>
+      String(input).endsWith(`/tracks/${uri(500).split(":")[2]}`)
+        ? Response.json(catalogTrack(500, { name: "Old Song" }))
+        : String(input).endsWith(`/tracks/${uri(501).split(":")[2]}`)
+          ? Response.json(catalogTrack(501, { name: "New Song" }))
+          : (default_?.(input, options) ?? Response.error()),
+    );
+    const { data } = await call("add_to_playlist", {
+      playlist_id: playlistId,
+      uris: [uri(1), uri(120), uri(500), uri(501)],
+    });
+    expect(data).toMatchObject({
+      track_count: 1,
+      tracks: [{ uri: uri(501) }],
+      already_present: [
+        { uri: uri(1), reason: "same_track" },
+        { uri: uri(120), reason: "same_track" },
+        { uri: uri(500), reason: "same_song_other_release" },
+      ],
+    });
+    await call("commit_playlist", { preview_id: data?.preview_id });
+    expect(additions().map((entry) => body(entry).uris)).toEqual([[uri(501)]]);
   });
 });

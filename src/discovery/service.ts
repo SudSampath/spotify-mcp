@@ -11,6 +11,7 @@ import {
 } from "../listenbrainz/client.js";
 import { MusicBrainzClient, MusicBrainzError } from "../musicbrainz/client.js";
 import { artistLookup, cacheKey } from "../musicbrainz/enrichment.js";
+import type { PlaylistService, PlaylistTrack } from "../playlist/service.js";
 import {
   type CatalogService,
   normalizeName,
@@ -22,12 +23,39 @@ import {
 const MIN_TAG_OVERLAP = 0.4;
 /** Keeps a call well inside the 60-second tool limit Codex uses by default. */
 const LOOKUP_DEADLINE_MS = 30_000;
+const MAX_SEEDS = 5;
 
 export interface DiscoveryInput {
   tags: string[];
   seeds: TrackInput[];
+  playlist_id?: string | undefined;
   limit: number;
   signal?: AbortSignal | undefined;
+}
+
+const asInput = (track: PlaylistTrack): TrackInput => ({
+  artist: track.artists[0] ?? "",
+  title: track.name,
+});
+
+/** One example song for each of a playlist's most frequent lead artists. */
+function playlistSeeds(
+  tracks: PlaylistTrack[],
+  chosen: TrackInput[],
+): TrackInput[] {
+  const used = new Set(chosen.map((seed) => normalizeName(seed.artist)));
+  const artists = new Map<string, { count: number; seed: TrackInput }>();
+  for (const seed of tracks.map(asInput)) {
+    const key = normalizeName(seed.artist);
+    if (!key || used.has(key)) continue;
+    const entry = artists.get(key) ?? { count: 0, seed };
+    entry.count++;
+    artists.set(key, entry);
+  }
+  return [...artists.values()]
+    .sort((a, b) => b.count - a.count)
+    .slice(0, Math.max(0, MAX_SEEDS - chosen.length))
+    .map((entry) => entry.seed);
 }
 
 interface SeedArtist {
@@ -63,6 +91,7 @@ export class DiscoveryService {
   private readonly musicbrainz: MusicBrainzClient;
   private readonly listenbrainz: ListenBrainzClient;
   private readonly openCache: () => Promise<LibraryCache>;
+  private readonly playlists: PlaylistService | undefined;
   private readonly now: () => number;
 
   constructor(
@@ -71,6 +100,7 @@ export class DiscoveryService {
       musicbrainz?: MusicBrainzClient | undefined;
       listenbrainz?: ListenBrainzClient | undefined;
       openCache?: (() => Promise<LibraryCache>) | undefined;
+      playlists?: PlaylistService | undefined;
       now?: () => number;
     } = {},
   ) {
@@ -79,6 +109,7 @@ export class DiscoveryService {
       options.musicbrainz ?? new MusicBrainzClient({ maxBackoffMs: 1_500 });
     this.listenbrainz = options.listenbrainz ?? new ListenBrainzClient();
     this.openCache = options.openCache ?? (() => LibraryCache.open());
+    this.playlists = options.playlists;
     this.now = options.now ?? Date.now;
   }
 
@@ -151,6 +182,13 @@ export class DiscoveryService {
   }
 
   async discover(input: DiscoveryInput) {
+    const playlist =
+      input.playlist_id && this.playlists
+        ? await this.playlists.allTracks(input.playlist_id, input.signal)
+        : null;
+    const examples = playlist
+      ? [...input.seeds, ...playlistSeeds(playlist.tracks, input.seeds)]
+      : input.seeds;
     const cache = await this.openCache();
     try {
       const warnings: string[] = [];
@@ -163,12 +201,12 @@ export class DiscoveryService {
       const profiles = cache.artistProfiles();
       const artists = await this.seedArtists(
         cache,
-        input.seeds.map((seed) => seed.artist),
+        examples.map((seed) => seed.artist),
         profiles,
         warnings,
         input.signal,
       );
-      const seeds = input.seeds.map((seed) => {
+      const seeds = examples.map((seed) => {
         const artist = artists.get(normalizeName(seed.artist));
         if (!artist)
           warnings.push(`No style data was found for ${seed.artist}.`);
@@ -201,13 +239,17 @@ export class DiscoveryService {
       }
       const results: ReturnType<typeof suggestion>[] = [];
       const seen = new Set<string>();
-      const seedTracks = new Set(input.seeds.map(trackIdentity));
+      const seedTracks = new Set(
+        [...input.seeds, ...(playlist?.tracks.map(asInput) ?? [])].map(
+          trackIdentity,
+        ),
+      );
       const add = (track: LibraryTrack, reason: object) => {
         const identity = trackIdentity({
           artist: track.artists[0]?.name ?? "",
           title: track.title,
         });
-        // Skips the examples themselves and repeat releases of one song.
+        // Skips the examples, the source playlist, and repeat releases of one song.
         if (seen.has(identity) || seedTracks.has(identity)) return false;
         seen.add(identity);
         results.push(suggestion(track, tags, reason));
@@ -293,6 +335,14 @@ export class DiscoveryService {
         status: missing > 0 ? ("partial" as const) : ("complete" as const),
         results,
         requested_limit: input.limit,
+        ...(playlist
+          ? {
+              playlist: {
+                name: playlist.name,
+                tracks_left_out: playlist.tracks.length,
+              },
+            }
+          : {}),
         seeds,
         similar_artists_not_in_library: [...similar.values()]
           .filter((artist) => !owned.has(artist.mbid))

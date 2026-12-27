@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/server";
 import { DiscoveryService } from "./discovery/service.js";
 import { SERVER_INSTRUCTIONS } from "./instructions.js";
 import type { LibraryCache } from "./library/cache.js";
+import { PlaylistService } from "./playlist/service.js";
 import { registerBuildPlaylistPrompt } from "./prompts/build-playlist.js";
 import { CatalogService } from "./spotify/catalog.js";
 import type { SpotifyClient } from "./spotify/client.js";
@@ -15,8 +16,10 @@ import { registerPlaylistTools } from "./tools/playlists.js";
 export function createServer(
   client: SpotifyClient = createSpotifyClient(),
   openLibraryCache?: () => Promise<LibraryCache>,
+  playlists = new PlaylistService(client, openLibraryCache),
   discovery = new DiscoveryService(new CatalogService(client), {
     openCache: openLibraryCache,
+    playlists,
   }),
 ): McpServer {
   const server = new McpServer(
@@ -27,7 +30,7 @@ export function createServer(
     },
   );
   registerPlaybackTools(server, client);
-  registerPlaylistTools(server, client, openLibraryCache);
+  registerPlaylistTools(server, playlists);
   registerCatalogTools(server, client);
   registerLibraryTools(server, client, openLibraryCache);
   registerDiscoveryTools(server, discovery);

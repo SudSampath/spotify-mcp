@@ -1,7 +1,7 @@
 # Spotify MCP
 
 Personal Spotify MCP server for Claude Code and Codex, running locally over stdio.
-The server has seventeen tools for playback, catalog search and resolution, a local
+The server has eighteen tools for playback, catalog search and resolution, a local
 Liked Songs cache, and style tags and discovery from MusicBrainz and ListenBrainz. It uses the
 Spotify Web API with PKCE login and automatic token refresh. It starts without
 credentials; Spotify requests return login instructions until you connect your
@@ -41,7 +41,7 @@ After building:
 pnpm dlx @modelcontextprotocol/inspector@2.13.0 --cli node dist/index.js --method tools/list
 ```
 
-Expected result: seventeen playback, catalog, playlist, library, and discovery tools listed below. The pinned Inspector
+Expected result: eighteen playback, catalog, playlist, library, and discovery tools listed below. The pinned Inspector
 command requires Node 22.19 or newer. To inspect interactively, omit `--cli` and
 `--method tools/list`.
 
@@ -114,6 +114,7 @@ Batch resolution sends progress notifications when the MCP client requests them.
 | Tool                                                   | Behavior                                                                                                                                        |
 | ------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
 | `list_playlists({limit?, offset?})`                    | Read playlist IDs, names, track counts, ownership, visibility, and URLs. Defaults to 20 results, maximum 50, with `next_offset` for pagination. |
+| `get_playlist_tracks({playlist_id, limit?, offset?})`  | Read songs in a playlist you own or collaborate on, in order, up to 100 per page. Marks songs that are also in Liked Songs.                     |
 | `create_playlist({name, description?, uris, public?})` | Prepare a local preview for a new playlist. Defaults to private; no Spotify changes.                                                            |
 | `add_to_playlist({playlist_id, uris})`                 | Prepare a local preview of additions to an existing owned or collaborative playlist. No Spotify changes.                                        |
 | `commit_playlist({preview_id})`                        | Write the exact approved preview: create a playlist if needed, then append tracks in batches of at most 100.                                    |
@@ -127,7 +128,9 @@ Previews list titles/artists, name, description, visibility, and track count.
 
 **Show the full preview and wait for explicit approval in chat before calling
 `commit_playlist`.** Preparing a preview never authorizes committing it. Playlist
-addition previews preserve existing items and deduplicate only within the request.
+addition previews preserve existing items. Songs already in the playlist, including
+another release of the same song, are listed under `already_present` and left out.
+Spotify does not allow reading playlists you neither own nor collaborate on.
 
 Preview tokens expire after 30 minutes and are bound to the Spotify account that
 prepared them. They persist privately in the local SQLite cache. Committing checks
@@ -253,7 +256,7 @@ since 2026-12-01. Tags cached from it are removed when the library opens, and
 
 ## Track discovery
 
-`discover_tracks({tags?, seeds?, limit?})` finds Liked Songs that fit up to
+`discover_tracks({tags?, seeds?, playlist_id?, limit?})` finds Liked Songs that fit up to
 five tags and up to five example tracks. Supply at least one of either. The limit
 defaults to 20, maximum 50. For example:
 
@@ -267,7 +270,10 @@ defaults to 20, maximum 50. For example:
   match the example's artist, and how often listeners play them together according to
   [ListenBrainz](https://listenbrainz.org). Both are matched by MusicBrainz ID. An
   example artist outside the library is found through Spotify search by exact name.
-- With both, every result must match the tags. Results are capped per artist, and
+- **A playlist** you own fills the remaining example slots with its most frequent artists,
+  one song each. The response names the examples used, and leaves out songs already in
+  the playlist.
+- With tags and examples together, every result must match the tags. Results are capped per artist, and
   leave out the examples themselves and repeat releases of the same song.
 
 Results come only from the library. When there are too few, the response lists similar
