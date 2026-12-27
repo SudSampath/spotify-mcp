@@ -29,6 +29,12 @@ export interface LibraryTrack extends CachedTrack {
   genres: string[];
   tags: TagEvidence[];
 }
+export interface ArtistProfile {
+  id: string;
+  name: string;
+  mbid: string | null;
+  tags: { name: string; count: number | null }[];
+}
 export interface LibraryFilters {
   genre?: string | undefined;
   artist?: string | undefined;
@@ -37,6 +43,7 @@ export interface LibraryFilters {
   limit: number;
   offset: number;
   uri?: string | undefined;
+  artist_id?: string | undefined;
   tag?: string | undefined;
   tags?: string[] | undefined;
   tag_level?: "track" | "artist" | "any" | undefined;
@@ -328,6 +335,22 @@ export class LibraryCache {
       .map((row) => ({ id: String(row.id), name: String(row.name) }));
   }
 
+  /** Library artists with their MusicBrainz identity and tags, when known. */
+  artistProfiles(): ArtistProfile[] {
+    return this.database
+      .prepare(`SELECT DISTINCT a.id, a.name, l.tags, l.source_url FROM artists a
+      JOIN track_artists ta ON ta.artist_id = a.id
+      LEFT JOIN lastfm_artist_links k ON k.artist_id = a.id AND k.lookup_key LIKE 'musicbrainz:%'
+      LEFT JOIN lastfm_lookups l ON l.cache_key = k.lookup_key ORDER BY a.name, a.id`)
+      .all()
+      .map((row) => ({
+        id: String(row.id),
+        name: String(row.name),
+        mbid: String(row.source_url).split("/artist/")[1] ?? null,
+        tags: row.tags === null ? [] : JSON.parse(String(row.tags)),
+      }));
+  }
+
   deleteLastfmLookup(key: string): void {
     this.transaction(() => {
       this.database
@@ -606,6 +629,12 @@ export class LibraryCache {
     if (filters.uri) {
       conditions.push("t.uri = ?");
       values.push(filters.uri);
+    }
+    if (filters.artist_id) {
+      conditions.push(
+        "EXISTS (SELECT 1 FROM track_artists ta WHERE ta.track_uri = t.uri AND ta.artist_id = ?)",
+      );
+      values.push(filters.artist_id);
     }
     for (const filterTag of filters.tags ??
       (filters.tag ? [filters.tag] : [])) {

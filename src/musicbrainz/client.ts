@@ -7,7 +7,6 @@ const SPOTIFY_ARTIST = "https://open.spotify.com/artist/";
 export const LINK_BATCH = 100;
 const TAG_BATCH = 50;
 const DEFAULT_CONTACT = "https://github.com/SudSampath/spotify-mcp";
-const MAX_BACKOFF_MS = 30_000;
 
 const tagsSchema = z
   .array(z.object({ name: z.string(), count: z.number() }))
@@ -46,6 +45,7 @@ interface ClientOptions {
   now?: () => number;
   maxRetries?: number;
   minIntervalMs?: number;
+  maxBackoffMs?: number;
   /** URL or email MusicBrainz can use to reach the maintainer. */
   contact?: string | undefined;
 }
@@ -57,6 +57,7 @@ export class MusicBrainzClient {
   private readonly now: () => number;
   private readonly maxRetries: number;
   private readonly minInterval: number;
+  private readonly maxBackoff: number;
   private readonly userAgent: string;
   private nextStart = 0;
 
@@ -66,6 +67,7 @@ export class MusicBrainzClient {
     this.now = options.now ?? Date.now;
     this.maxRetries = options.maxRetries ?? 8;
     this.minInterval = options.minIntervalMs ?? 1_100;
+    this.maxBackoff = options.maxBackoffMs ?? 30_000;
     const contact =
       options.contact?.replace(/[^\x21-\x7e]/g, "") || DEFAULT_CONTACT;
     this.userAgent = `spotify-mcp/0.1.0 ( ${contact} )`;
@@ -157,7 +159,7 @@ export class MusicBrainzClient {
     signal?.throwIfAborted();
   }
 
-  /** Returns null for HTTP 404. Callers must not overlap requests. */
+  /** Returns null for HTTP 404. */
   private async request(
     path: string,
     query: URLSearchParams,
@@ -165,9 +167,10 @@ export class MusicBrainzClient {
   ): Promise<unknown> {
     for (let attempt = 0; ; attempt++) {
       signal?.throwIfAborted();
-      const wait = this.nextStart - this.now();
-      if (wait > 0) await this.pause(wait, signal);
-      this.nextStart = this.now() + this.minInterval;
+      // Reserve a slot before waiting so overlapping calls stay paced.
+      const start = Math.max(this.now(), this.nextStart);
+      this.nextStart = start + this.minInterval;
+      if (start > this.now()) await this.pause(start - this.now(), signal);
       this.requests++;
       const timeout = AbortSignal.timeout(30_000);
       let status: number | undefined;
@@ -191,7 +194,7 @@ export class MusicBrainzClient {
       if (!transient || attempt >= this.maxRetries)
         throw new MusicBrainzError(status);
       await this.pause(
-        Math.max(retryAfter, Math.min(2_000 * 2 ** attempt, MAX_BACKOFF_MS)),
+        Math.max(retryAfter, Math.min(2_000 * 2 ** attempt, this.maxBackoff)),
         signal,
       );
     }

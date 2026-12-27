@@ -1,435 +1,394 @@
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { Client, InMemoryTransport } from "@modelcontextprotocol/client";
-import type { McpServer } from "@modelcontextprotocol/server";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { LastfmClient } from "../src/lastfm/client.js";
-import { LastfmConfigError } from "../src/lastfm/config.js";
-import { DiscoveryService } from "../src/lastfm/discovery.js";
+import { DiscoveryService } from "../src/discovery/service.js";
 import { LibraryCache } from "../src/library/cache.js";
-import { createServer } from "../src/server.js";
+import { ListenBrainzClient } from "../src/listenbrainz/client.js";
+import { MusicBrainzClient } from "../src/musicbrainz/client.js";
 import { CatalogService } from "../src/spotify/catalog.js";
 import { SpotifyClient } from "../src/spotify/client.js";
-import {
-  catalogTrack,
-  searchPage as searchResponse,
-} from "./fixtures/catalog.js";
-import { jazzArtist, likedSong } from "./fixtures/library.js";
+import { likedSong } from "./fixtures/library.js";
 
-type Result = Awaited<ReturnType<DiscoveryService["discover"]>>;
+type Fetch = typeof globalThis.fetch;
+const mbid = (index: number) =>
+  `${String(index).repeat(8)}-1111-4111-8111-111111111111`;
+const artist = (index: number, name: string, tags: Record<string, number>) => ({
+  id: String(index).repeat(22),
+  name,
+  mbid: mbid(index),
+  tags,
+});
+const funk = artist(1, "Funk Artist", { funk: 5, jazz: 4 });
+const fusion = artist(2, "Fusion Artist", { funk: 4, jazz: 5 });
+const metal = artist(3, "Metal Artist", { metal: 9 });
+const untagged = artist(4, "Untagged Artist", {});
+
 let directory: string;
-let client: Client;
-let server: McpServer;
-let fetch: ReturnType<typeof vi.fn<typeof globalThis.fetch>>;
-let spotifyFetch: ReturnType<typeof vi.fn<typeof globalThis.fetch>>;
-let getApiKey: ReturnType<typeof vi.fn<() => Promise<string>>>;
-let lastfm: LastfmClient;
-let spotify: SpotifyClient;
+let spotifyFetch: ReturnType<typeof vi.fn<Fetch>>;
+let musicbrainzFetch: ReturnType<typeof vi.fn<Fetch>>;
+let listenbrainzFetch: ReturnType<typeof vi.fn<Fetch>>;
+let globalFetch: ReturnType<typeof vi.fn<Fetch>>;
+let discovery: DiscoveryService;
 const openCache = () => LibraryCache.open(directory);
-const identity = (index: number) => ({
-  artist: jazzArtist.name,
-  title: `Synthetic Song ${index}`,
-});
-const candidate = (index: number, match?: string) => ({
-  artist: { name: jazzArtist.name },
-  name: identity(index).title,
-  url: `https://www.last.fm/music/Synthetic/_/Song${index}`,
-  ...(match ? { match } : {}),
-});
-const chart = (...indexes: number[]) =>
-  Response.json({
-    tracks: { track: indexes.map((index) => candidate(index)) },
+const similar = (...rows: [string, string, number][]) =>
+  Response.json(
+    rows.map(([id, name, score]) => ({ artist_mbid: id, name, score })),
+  );
+const discover = (input: object) =>
+  discovery.discover({
+    tags: [],
+    seeds: [],
+    limit: 10,
+    tag_level: "any",
+    ...input,
   });
-const similar = (...indexes: number[]) =>
-  Response.json({
-    similartracks: { track: indexes.map((index) => candidate(index, "49.5")) },
-  });
-const catalog = (index: number) =>
-  catalogTrack(index, {
-    name: identity(index).title,
-    artists: [jazzArtist.name],
-  });
+
+/** Saves songs numbered from each artist's index: 11, 12, 21, 22 and so on. */
+async function seed(songsEach = 2) {
+  const cache = await openCache();
+  try {
+    const songs = [funk, fusion, metal, untagged].flatMap((value, position) => {
+      cache.saveArtist({ id: value.id, name: value.name, genres: [] });
+      const key = `musicbrainz:artist:${value.id}`;
+      cache.saveLastfmLookup({
+        key,
+        level: "artist",
+        artist: value.name,
+        title: null,
+        tags: Object.entries(value.tags).map(([name, count]) => ({
+          name,
+          normalized: name,
+          count,
+          url: `https://musicbrainz.org/tag/${name}`,
+        })),
+        sourceUrl: `https://musicbrainz.org/artist/${value.mbid}`,
+        fetchedAt: Date.now(),
+        expiresAt: Date.now() + 60_000,
+        notFound: false,
+      });
+      cache.linkLastfmArtist(value.id, key);
+      return Array.from({ length: songsEach }, (_, index) =>
+        likedSong((position + 1) * 10 + index + 1, { artists: [value] }),
+      );
+    });
+    cache.saveTracks(
+      songs.map(({ track, added_at }) => ({
+        uri: track.uri,
+        id: track.id,
+        title: track.name,
+        album: track.album.name,
+        year: 2020,
+        addedAt: added_at,
+        artists: track.artists,
+      })),
+      "synthetic",
+    );
+    cache.finishSync(new Date().toISOString(), null, "synthetic");
+  } finally {
+    cache.close();
+  }
+}
 
 beforeEach(async () => {
   directory = await mkdtemp(join(tmpdir(), "spotify-mcp-discovery-"));
-  fetch = vi.fn<typeof globalThis.fetch>();
-  fetch.mockRejectedValue(new Error("Unexpected Last.fm request"));
-  spotifyFetch = vi.fn<typeof globalThis.fetch>();
-  spotifyFetch.mockRejectedValue(new Error("Unexpected Spotify request"));
-  getApiKey = vi.fn<() => Promise<string>>().mockResolvedValue("a".repeat(32));
-  lastfm = new LastfmClient({
-    fetch,
-    getApiKey,
-    minIntervalMs: 0,
-    maxRetries: 0,
-  });
-  spotify = new SpotifyClient({
-    fetch: spotifyFetch,
-    getAccessToken: async () => "synthetic-token",
-  });
-  server = createServer(spotify, openCache, lastfm);
-  client = new Client({ name: "synthetic-discovery-tests", version: "0.1.0" });
-  const [a, b] = InMemoryTransport.createLinkedPair();
-  await server.connect(b);
-  await client.connect(a);
-  const cache = await openCache();
-  try {
-    cache.saveArtist(jazzArtist);
-    cache.saveTracks(
-      [1, 2, 3].map((index) => {
-        const song = likedSong(index);
-        return {
-          uri: song.track.uri,
-          id: song.track.id,
-          title: song.track.name,
-          album: song.track.album.name,
-          year: 2020,
-          addedAt: song.added_at,
-          artists: song.track.artists,
-        };
+  spotifyFetch = vi.fn<Fetch>().mockRejectedValue(new Error("Unexpected"));
+  musicbrainzFetch = vi.fn<Fetch>().mockRejectedValue(new Error("Unexpected"));
+  listenbrainzFetch = vi.fn<Fetch>(async () => similar());
+  // Any client that isn't injected here, such as Last.fm, would use this.
+  globalFetch = vi.fn<Fetch>().mockRejectedValue(new Error("Unexpected"));
+  vi.stubGlobal("fetch", globalFetch);
+  discovery = new DiscoveryService(
+    new CatalogService(
+      new SpotifyClient({
+        fetch: spotifyFetch,
+        getAccessToken: async () => "synthetic-token",
       }),
-      "synthetic-sync",
-    );
-    cache.finishSync(new Date().toISOString(), null, "synthetic-sync");
-  } finally {
-    cache.close();
-  }
+    ),
+    {
+      musicbrainz: new MusicBrainzClient({
+        fetch: musicbrainzFetch,
+        minIntervalMs: 0,
+        maxRetries: 0,
+      }),
+      listenbrainz: new ListenBrainzClient({ fetch: listenbrainzFetch }),
+      openCache,
+    },
+  );
 });
-
 afterEach(async () => {
-  await client.close();
-  await server.close();
+  expect(globalFetch).not.toHaveBeenCalled();
+  vi.unstubAllGlobals();
   await rm(directory, { recursive: true, force: true });
 });
 
-async function tags(
-  index: number,
-  names: string[],
-  level: "track" | "artist" = "track",
-) {
-  const cache = await openCache();
-  try {
-    const key = `synthetic-${level}-${index}`;
-    cache.saveLastfmLookup({
-      key,
-      level,
-      artist: jazzArtist.name,
-      title: level === "track" ? identity(index).title : null,
-      tags: names.map((name) => ({
-        name,
-        normalized: name.toLowerCase(),
-        count: 80,
-        url: `https://www.last.fm/tag/${name}`,
-      })),
-      sourceUrl: "https://www.last.fm/music/Synthetic",
-      fetchedAt: Date.now(),
-      expiresAt: Date.now() + 60_000,
-      notFound: false,
+const artistsOf = (result: Awaited<ReturnType<typeof discover>>) => [
+  ...new Set(result.results.map((track) => track.artists[0])),
+];
+
+describe("Track discovery", () => {
+  it("Given tags, when enough songs match, then it returns only matching library songs without any request", async () => {
+    await seed();
+    const result = await discover({ tags: ["funk", "jazz"], limit: 4 });
+    expect(result.status).toBe("complete");
+    expect(artistsOf(result).sort()).toEqual(["Funk Artist", "Fusion Artist"]);
+    expect(result.results[0]?.tags[0]).toMatchObject({
+      source: "MusicBrainz",
+      level: "artist",
     });
-    if (level === "track") cache.linkLastfmTrack(catalog(index).uri, key);
-    else cache.linkLastfmArtist(jazzArtist.id, key);
-  } finally {
-    cache.close();
-  }
-}
-async function discover(args: Record<string, unknown>) {
-  const response = await client.callTool({
-    name: "discover_tracks",
-    arguments: args,
-  });
-  expect(response.isError).not.toBe(true);
-  return response.structuredContent as Result;
-}
-
-describe("Last.fm discovery", () => {
-  it("Given fresh Spotify metadata identifies an existing library URI, when discovered after a catalog track, then reports library membership and sorts it first", async () => {
-    fetch.mockResolvedValueOnce(chart(4, 5));
-    spotifyFetch
-      .mockResolvedValueOnce(searchResponse([catalog(4)]))
-      .mockResolvedValueOnce(
-        searchResponse([
-          catalogTrack(1, {
-            name: identity(5).title,
-            artists: [jazzArtist.name],
-          }),
-        ]),
-      );
-    const result = await discover({ tags: ["jazz"], limit: 2 });
-    expect(
-      result.results.map((value) => [
-        value.uri,
-        value.source,
-        value.verified_by,
-      ]),
-    ).toEqual([
-      [catalog(1).uri, "library", "spotify_search"],
-      [catalog(4).uri, "catalog", "spotify_search"],
-    ]);
+    expect(result).not.toHaveProperty("next_step");
+    expect(listenbrainzFetch).not.toHaveBeenCalled();
   });
 
-  it("Given distinct candidates resolve to the same Spotify URI, when discovered, then returns that URI only once", async () => {
-    fetch.mockResolvedValueOnce(chart(4, 5));
-    spotifyFetch
-      .mockResolvedValueOnce(searchResponse([catalog(4)]))
-      .mockResolvedValueOnce(
-        searchResponse([
-          catalogTrack(4, {
-            name: identity(5).title,
-            artists: [jazzArtist.name],
-          }),
-        ]),
-      );
-    const result = await discover({ tags: ["jazz"], limit: 2 });
-    expect(result.results.map((value) => value.uri)).toEqual([catalog(4).uri]);
-    expect(result.catalog_candidates_verified).toBe(2);
-    expect(result.results[0]?.evidence).toHaveLength(2);
-  });
-
-  it("Given enough tagged library matches, when discovering offline, then returns local evidence without any provider request", async () => {
-    await tags(1, ["uptempo"]);
-    getApiKey.mockRejectedValue(new LastfmConfigError());
-    const result = await discover({ tags: ["uptempo"], limit: 1 });
-    expect(result.results).toMatchObject([
-      {
-        uri: catalog(1).uri,
-        source: "library",
-        verified_by: "spotify_library_cache",
-        evidence: [{ kind: "cached_tag", level: "track", tag: "uptempo" }],
-      },
-    ]);
-    expect(result.lastfm_requests).toBe(0);
-    expect(fetch).not.toHaveBeenCalled();
-    expect(spotifyFetch).not.toHaveBeenCalled();
-    expect(getApiKey).not.toHaveBeenCalled();
-  });
-
-  it("Given artist-only tags, when track evidence is required, then unknown track tags do not match", async () => {
-    await tags(1, ["uptempo"], "artist");
-    fetch.mockResolvedValueOnce(chart());
+  it("Given an example by a library artist, then it says which tags it used, ranks similar artists, and leaves out the example", async () => {
+    await seed();
     const result = await discover({
-      tags: ["uptempo"],
-      tag_level: "track",
-      limit: 1,
+      seeds: [{ artist: "Funk Artist", title: "Synthetic Song 11" }],
     });
-    expect(result.results).toEqual([]);
-    expect(result.lastfm_requests).toBe(1);
-    expect(spotifyFetch).not.toHaveBeenCalled();
-  });
-
-  it("Given chart candidates in catalog-first order, when discovered, then cached library tracks precede verified catalog additions", async () => {
-    fetch.mockResolvedValueOnce(chart(4, 1));
-    spotifyFetch.mockResolvedValueOnce(searchResponse([catalog(4)]));
-    const result = await discover({ tags: ["uptempo"], limit: 2 });
-    expect(result.results.map((value) => [value.uri, value.source])).toEqual([
-      [catalog(1).uri, "library"],
-      [catalog(4).uri, "catalog"],
+    expect(result.seeds).toMatchObject([
+      { artist_found_in: "library", artist_tags: ["funk", "jazz"] },
     ]);
+    expect(artistsOf(result)).toEqual(["Funk Artist", "Fusion Artist"]);
+    expect(result.results.map((track) => track.title)).not.toContain(
+      "Synthetic Song 11",
+    );
     expect(result.results[1]).toMatchObject({
-      verified_by: "spotify_search",
-      confidence: 1,
-      evidence: [{ kind: "lastfm_tag_listing", tag: "uptempo" }],
+      matched_artist: "Fusion Artist",
+      example_artist: false,
+      tag_overlap: 0.98,
     });
-    expect(result.library_matches).toBe(1);
-    expect(result.catalog_matches).toBe(1);
-    expect(spotifyFetch).toHaveBeenCalledTimes(1);
-    expect(
-      [...fetch.mock.calls, ...spotifyFetch.mock.calls].every(
-        (call) => call[1]?.method === "GET",
+  });
+
+  it("Given listening similarity, then it surfaces untagged library artists and lists similar artists outside the library", async () => {
+    await seed();
+    listenbrainzFetch.mockImplementation(async () =>
+      similar(
+        [mbid(8), "Outside Artist", 200],
+        [untagged.mbid, untagged.name, 100],
       ),
-    ).toBe(true);
-  });
-
-  it("Given a seed and raw similarity scores, when discovering, then preserves provenance without claiming measured audio features", async () => {
-    fetch.mockResolvedValueOnce(similar(4, 2));
-    spotifyFetch.mockResolvedValueOnce(searchResponse([catalog(4)]));
-    const result = await discover({ seeds: [identity(9)], limit: 2 });
-    expect(result.results.map((value) => value.uri)).toEqual([
-      catalog(2).uri,
-      catalog(4).uri,
-    ]);
-    expect(result.results[0]?.evidence).toMatchObject([
-      { kind: "lastfm_similarity", seed: identity(9), similarity_score: 49.5 },
-    ]);
-    expect(result.note).toContain("not measured tempo");
-    expect(JSON.stringify(result)).not.toContain('"bpm"');
-    expect(
-      new URL(String(fetch.mock.calls[0]?.[0])).searchParams.get("method"),
-    ).toBe("track.getSimilar");
-  });
-
-  it("Given multiple requested tags, when a candidate appears in only one listing, then excludes it as insufficient evidence", async () => {
-    fetch.mockResolvedValueOnce(chart(1, 4)).mockResolvedValueOnce(chart(4));
-    spotifyFetch.mockResolvedValueOnce(searchResponse([catalog(4)]));
-    const result = await discover({ tags: ["uptempo", "jazz"], limit: 2 });
-    expect(result.results.map((value) => value.uri)).toEqual([catalog(4).uri]);
-    expect(result.unresolved).toMatchObject([
-      { input: identity(1), reason: "insufficient_tag_evidence" },
-    ]);
-    expect(result.results[0]?.evidence).toHaveLength(2);
-    expect(spotifyFetch).toHaveBeenCalledTimes(1);
-  });
-
-  it("Given cached tag evidence, when matching all tags locally, then requires every tag and honors track level", async () => {
-    await tags(1, ["uptempo", "jazz"]);
-    await tags(2, ["jazz"]);
-    const result = await discover({
-      tags: ["uptempo", "jazz"],
-      tag_level: "track",
-      limit: 1,
-    });
-    expect(result.results.map((value) => value.uri)).toEqual([catalog(1).uri]);
-    expect(fetch).not.toHaveBeenCalled();
-  });
-
-  it("Given overlapping tag and seed sources, when merged, then verifies each candidate once and preserves both sources", async () => {
-    fetch.mockResolvedValueOnce(chart(4, 4)).mockResolvedValueOnce(similar(4));
-    spotifyFetch.mockResolvedValueOnce(searchResponse([catalog(4)]));
-    const result = await discover({
-      tags: ["jazz", " JAZZ "],
-      seeds: [identity(9), identity(9)],
-      limit: 2,
-    });
-    expect(result.results).toHaveLength(1);
-    expect(result.results[0]?.evidence.map((value) => value.kind)).toEqual([
-      "lastfm_tag_listing",
-      "lastfm_similarity",
-    ]);
-    expect(result.lastfm_requests).toBe(2);
-    expect(result.catalog_candidates_verified).toBe(1);
-  });
-
-  it.each([
-    { name: identity(4).title, artists: ["Different Synthetic Artist"] },
-    { name: "Different Synthetic Song", artists: [jazzArtist.name] },
-    { name: `${identity(4).title} - Live`, artists: [jazzArtist.name] },
-  ])(
-    "Given a wrong artist, song or version %j, when verified, then returns unresolved without a Spotify URI",
-    async (options) => {
-      fetch.mockResolvedValueOnce(chart(4));
-      spotifyFetch.mockImplementation(async () =>
-        searchResponse([catalogTrack(4, options)]),
-      );
-      const result = await discover({ tags: ["jazz"], limit: 1 });
-      expect(result.results).toEqual([]);
-      expect(result.unresolved).toHaveLength(1);
-      expect(JSON.stringify(result.unresolved)).not.toContain("spotify:track:");
-      expect(spotifyFetch).toHaveBeenCalledTimes(2);
-    },
-  );
-
-  it("Given exhausted Last.fm budget, when more sources remain, then stops requests and reports incomplete evidence", async () => {
-    fetch.mockImplementation(async () => chart(4));
-    const result = await discover({
-      tags: ["jazz", "uptempo", "funk"],
-      request_budget: 2,
-    });
-    expect(fetch).toHaveBeenCalledTimes(2);
-    expect(result.lastfm_requests).toBe(2);
-    expect(result.results).toEqual([]);
-    expect(result.warnings.join(" ")).toMatch(/budget/i);
-    expect(spotifyFetch).not.toHaveBeenCalled();
-  });
-
-  it("Given a catalog verification limit, when the first candidate fails, then stops at the limit without fabricating later matches", async () => {
-    fetch.mockResolvedValueOnce(chart(4, 5));
-    spotifyFetch.mockImplementation(async () => searchResponse([]));
-    const result = await discover({ tags: ["jazz"], resolve_limit: 1 });
-    expect(result.catalog_candidates_verified).toBe(1);
-    expect(result.results).toEqual([]);
-    expect(result.warnings.join(" ")).toMatch(/verification limit/);
-    expect(spotifyFetch).toHaveBeenCalledTimes(2);
-  });
-
-  it("Given cached source candidates, when repeated in a new service call, then skips Last.fm HTTP but verifies Spotify identities again", async () => {
-    fetch.mockResolvedValueOnce(chart(4));
-    spotifyFetch.mockImplementation(async () => searchResponse([catalog(4)]));
-    await discover({ tags: ["jazz"], limit: 1 });
-    const result = await discover({ tags: ["JAZZ"], limit: 1 });
-    expect(fetch).toHaveBeenCalledTimes(1);
-    expect(result.lastfm_requests).toBe(0);
-    expect(result.sources[0]?.cache_hit).toBe(true);
-    expect(spotifyFetch).toHaveBeenCalledTimes(2);
-  });
-
-  it.each(["no-store", "max-age=0"])(
-    "Given provider %s caching policy, when repeated, then fetches source candidates again",
-    async (control) => {
-      fetch.mockImplementation(async () =>
-        Response.json(
-          { tracks: { track: [] } },
-          { headers: { "Cache-Control": control } },
-        ),
-      );
-      await discover({ tags: ["jazz"] });
-      await discover({ tags: ["jazz"] });
-      expect(fetch).toHaveBeenCalledTimes(2);
-    },
-  );
-
-  it("Given an empty source, when six hours elapse, then its negative cache expires", async () => {
-    let now = Date.now();
-    const discovery = new DiscoveryService(
-      new CatalogService(spotify),
-      lastfm,
-      openCache,
-      () => now,
     );
-    fetch.mockImplementation(async () => chart());
-    const input = {
+    const result = await discover({
+      seeds: [{ artist: "Funk Artist", title: "Another Song" }],
+    });
+    expect(artistsOf(result)).toContain("Untagged Artist");
+    expect(artistsOf(result)).not.toContain("Metal Artist");
+    expect(result.similar_artists_not_in_library).toEqual(["Outside Artist"]);
+  });
+
+  it("Given too few library matches, then it tells the agent to suggest songs and verify them", async () => {
+    await seed();
+    const result = await discover({ tags: ["metal"], limit: 5 });
+    expect(result).toMatchObject({ status: "partial" });
+    expect(result.results).toHaveLength(2);
+    expect(result.next_step).toMatch(/^3 more tracks.*resolve_tracks/);
+  });
+
+  it("Given tags and an example, then every result satisfies both", async () => {
+    await seed();
+    listenbrainzFetch.mockImplementation(async () =>
+      similar([metal.mbid, metal.name, 100]),
+    );
+    const result = await discover({
       tags: ["jazz"],
-      seeds: [],
-      limit: 1,
-      tag_level: "any" as const,
-      request_budget: 1,
-      resolve_limit: 1,
-    };
-    await discovery.discover(input);
-    now += 6 * 60 * 60 * 1000 - 1;
-    expect((await discovery.discover(input)).lastfm_requests).toBe(0);
-    now += 2;
-    expect((await discovery.discover(input)).lastfm_requests).toBe(1);
-    expect(fetch).toHaveBeenCalledTimes(2);
+      seeds: [{ artist: "Funk Artist", title: "Another Song" }],
+    });
+    expect(artistsOf(result)).toEqual(["Funk Artist", "Fusion Artist"]);
   });
 
-  it("Given missing Last.fm credentials, when local matches are insufficient, then retains supported matches and reports configuration instructions", async () => {
-    await tags(1, ["jazz"]);
-    getApiKey.mockRejectedValue(new LastfmConfigError());
-    const result = await discover({ tags: ["jazz"], limit: 2 });
-    expect(result.results.map((value) => value.uri)).toEqual([catalog(1).uri]);
-    expect(result.warnings.join(" ")).toContain("lastfm:configure");
-    expect(fetch).not.toHaveBeenCalled();
-    expect((await client.listTools()).tools.length).toBe(19);
+  it("Given an artist with many songs, then no artist fills the list", async () => {
+    await seed(9);
+    const result = await discover({
+      seeds: [{ artist: "Funk Artist", title: "Another Song" }],
+      limit: 8,
+    });
+    expect(
+      result.results.filter((track) => track.artists[0] === "Funk Artist"),
+    ).toHaveLength(2);
   });
 
-  it("Given a provider error containing credentials, when returned as a warning, then removes secrets and does not cache the error", async () => {
-    fetch.mockImplementation(async () =>
-      Response.json({ error: 10, message: `bad ${"a".repeat(32)}` }),
+  it("Given collaborators who rank separately, then their shared lead artist is still capped", async () => {
+    await seed(9);
+    const cache = await openCache();
+    try {
+      const songs = Array.from({ length: 9 }, (_, index) =>
+        likedSong(100 + index, { artists: [funk, fusion] }),
+      );
+      cache.saveTracks(
+        songs.map(({ track }) => ({
+          uri: track.uri,
+          id: track.id,
+          title: track.name,
+          album: track.album.name,
+          year: 2020,
+          addedAt: "2026-06-01T00:00:00.000Z",
+          artists: track.artists,
+        })),
+        null,
+      );
+    } finally {
+      cache.close();
+    }
+    const result = await discover({
+      seeds: [{ artist: "Funk Artist", title: "Another Song" }],
+      limit: 8,
+    });
+    expect(
+      result.results.filter((track) => track.artists[0] === "Funk Artist"),
+    ).toHaveLength(2);
+    expect(artistsOf(result)).toContain("Fusion Artist");
+  });
+
+  it("Given one artist supported by tags and listening, then they outrank a closer tag match without listening", async () => {
+    await seed();
+    listenbrainzFetch.mockImplementation(async () =>
+      similar([mbid(8), "Outside", 100], [fusion.mbid, fusion.name, 10]),
     );
-    const first = await discover({ tags: ["jazz"] });
-    await discover({ tags: ["jazz"] });
-    expect(first.warnings.join(" ")).toContain("lastfm:configure");
-    expect(JSON.stringify(first)).not.toContain("a".repeat(32));
-    expect(fetch).toHaveBeenCalledTimes(2);
+    const cache = await openCache();
+    try {
+      const twin = { id: "5".repeat(22), name: "Tag Twin", genres: [] };
+      cache.saveArtist(twin);
+      const { track, added_at } = likedSong(90, { artists: [twin] });
+      cache.saveTracks(
+        [
+          {
+            uri: track.uri,
+            id: track.id,
+            title: track.name,
+            album: track.album.name,
+            year: 2020,
+            addedAt: added_at,
+            artists: track.artists,
+          },
+        ],
+        null,
+      );
+      const source = cache.readLastfmLookup(`musicbrainz:artist:${funk.id}`);
+      if (!source) throw new Error("Missing fixture");
+      const key = `musicbrainz:artist:${twin.id}`;
+      cache.saveLastfmLookup({
+        ...source,
+        key,
+        sourceUrl: `https://musicbrainz.org/artist/${mbid(5)}`,
+      });
+      cache.linkLastfmArtist(twin.id, key);
+    } finally {
+      cache.close();
+    }
+    const result = await discover({
+      seeds: [{ artist: "Funk Artist", title: "Another Song" }],
+    });
+    expect(artistsOf(result)).toEqual([
+      "Funk Artist",
+      "Fusion Artist",
+      "Tag Twin",
+    ]);
+    expect(result.results.at(-1)).toMatchObject({
+      shared_tags: ["funk", "jazz"],
+    });
   });
 
-  it.each([
-    {},
-    { tags: [] },
-    { tags: ["jazz"], limit: 51 },
-    { seeds: [{ title: "Missing artist" }] },
-    { tags: ["jazz"], request_budget: 21 },
-    { tags: ["jazz"], resolve_limit: 0 },
-  ])(
-    "Given invalid inputs %j, when called, then rejects before provider requests",
-    async (arguments_) => {
-      const result = await client.callTool({
-        name: "discover_tracks",
-        arguments: arguments_,
-      });
-      expect(result.isError).toBe(true);
-      expect(fetch).not.toHaveBeenCalled();
-      expect(spotifyFetch).not.toHaveBeenCalled();
-    },
-  );
+  it("Given an example artist outside the library, then it finds their tags through their Spotify link", async () => {
+    await seed();
+    const id = "9".repeat(22);
+    spotifyFetch.mockImplementation(async () =>
+      Response.json({
+        artists: {
+          items: [{ name: "New Artist", uri: `spotify:artist:${id}` }],
+        },
+      }),
+    );
+    musicbrainzFetch.mockImplementation(async (url) =>
+      Response.json(
+        String(url).includes("/url?")
+          ? {
+              resource: `https://open.spotify.com/artist/${id}`,
+              relations: [{ artist: { id: mbid(9) } }],
+            }
+          : {
+              artists: [{ id: mbid(9), tags: [{ name: "metal", count: 3 }] }],
+            },
+      ),
+    );
+    const result = await discover({
+      seeds: [{ artist: "New Artist", title: "New Song" }],
+    });
+    expect(result.seeds).toMatchObject([
+      { artist_found_in: "musicbrainz", artist_tags: ["metal"] },
+    ]);
+    expect(artistsOf(result)).toEqual(["Metal Artist"]);
+    musicbrainzFetch.mockClear();
+    const again = await discover({
+      seeds: [{ artist: "New Artist", title: "New Song" }],
+    });
+    expect(again.results).toEqual(result.results);
+    expect(musicbrainzFetch).not.toHaveBeenCalled();
+  });
+
+  it("Given ListenBrainz is unavailable, then tag matches still work with one warning", async () => {
+    await seed();
+    listenbrainzFetch.mockImplementation(
+      async () => new Response(null, { status: 503 }),
+    );
+    const result = await discover({
+      seeds: [
+        { artist: "Funk Artist", title: "One" },
+        { artist: "Fusion Artist", title: "Two" },
+      ],
+    });
+    expect(result.results.length).toBeGreaterThan(0);
+    expect(result.warnings).toEqual([
+      "ListenBrainz similar artists are unavailable right now.",
+    ]);
+  });
+
+  it("Given MusicBrainz is busy, then library examples still work and nothing is saved as missing", async () => {
+    await seed();
+    const id = "9".repeat(22);
+    spotifyFetch.mockImplementation(async () =>
+      Response.json({
+        artists: {
+          items: [{ name: "New Artist", uri: `spotify:artist:${id}` }],
+        },
+      }),
+    );
+    musicbrainzFetch.mockImplementation(
+      async () => new Response(null, { status: 503 }),
+    );
+    const result = await discover({
+      seeds: [
+        { artist: "Funk Artist", title: "One" },
+        { artist: "New Artist", title: "Two" },
+      ],
+    });
+    expect(artistsOf(result)).toContain("Funk Artist");
+    expect(result.warnings).toEqual([
+      expect.stringContaining("MusicBrainz is busy"),
+      "No style data was found for New Artist.",
+    ]);
+    const cache = await openCache();
+    try {
+      expect(cache.readLastfmLookup(`musicbrainz:artist:${id}`)).toBeNull();
+    } finally {
+      cache.close();
+    }
+  });
+
+  it("Given an unknown example artist, then it warns instead of guessing", async () => {
+    await seed();
+    spotifyFetch.mockImplementation(async () =>
+      Response.json({ artists: { items: [] } }),
+    );
+    const result = await discover({
+      seeds: [{ artist: "Nobody", title: "Nothing" }],
+    });
+    expect(result.results).toEqual([]);
+    expect(result.warnings).toEqual(["No style data was found for Nobody."]);
+  });
+
+  it("Given an unsynced library, then it asks for a sync", async () => {
+    const result = await discover({ tags: ["jazz"] });
+    expect(result.warnings).toEqual([
+      "Run sync_library to enable library matching.",
+    ]);
+  });
 });

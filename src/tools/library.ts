@@ -35,12 +35,16 @@ export function libraryLine(
   const tags = tag
     ? track.tags.filter((value) => value.normalized.includes(normalizeTag(tag)))
     : track.tags;
-  const labels = tags
+  // Collaborators often share a tag, so list each label once.
+  const labels = [
+    ...new Set(
+      tags.map(
+        (value) =>
+          `${value.source} ${value.level}${value.stale ? " (stale)" : ""}: ${short(value.name, 20)}`,
+      ),
+    ),
+  ]
     .slice(0, 2)
-    .map(
-      (value) =>
-        `${value.source} ${value.level}${value.stale ? " (stale)" : ""}: ${short(value.name, 20)}`,
-    )
     .join(", ");
   return `${short(track.artists.map((artist) => artist.name).join(", "), 32)} – ${short(track.title, 48)} – ${track.year ?? "?"} – ${short(genres.slice(0, 2).join(", "), 32) || "-"}${labels ? ` – ${labels}` : ""} – ${track.uri}`;
 }

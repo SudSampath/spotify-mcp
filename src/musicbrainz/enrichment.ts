@@ -1,8 +1,13 @@
 import { randomUUID } from "node:crypto";
 import { type LastfmLookup, normalizeTag } from "../lastfm/types.js";
 import { LibraryCache } from "../library/cache.js";
-import { LINK_BATCH, MusicBrainzClient } from "./client.js";
+import {
+  LINK_BATCH,
+  type MusicBrainzArtist,
+  MusicBrainzClient,
+} from "./client.js";
 
+const ARTIST_URL = "https://musicbrainz.org/artist/";
 const DAY = 24 * 60 * 60 * 1_000;
 const POSITIVE_TTL = 90 * DAY;
 const EMPTY_TTL = 30 * DAY;
@@ -52,24 +57,7 @@ export async function tagLibraryArtists(
         const match = found.get(artist.id);
         const tags = match?.tags ?? [];
         outcomes[match ? (tags.length ? "tagged" : "untagged") : "not_found"]++;
-        const lookup: LastfmLookup = {
-          key: cacheKey(artist.id),
-          level: "artist",
-          artist: artist.name,
-          title: null,
-          tags: tags.map((tag) => ({
-            ...tag,
-            normalized: normalizeTag(tag.name),
-            url: `https://musicbrainz.org/tag/${encodeURIComponent(tag.name)}`,
-          })),
-          sourceUrl: match
-            ? `https://musicbrainz.org/artist/${match.ids[0]}`
-            : "https://musicbrainz.org",
-          fetchedAt,
-          expiresAt: fetchedAt + (tags.length ? POSITIVE_TTL : EMPTY_TTL),
-          notFound: !match,
-          allowStale: true,
-        };
+        const lookup = artistLookup(artist, match, fetchedAt);
         cache.saveLastfmLookup(lookup);
         cache.linkLastfmArtist(artist.id, lookup.key);
       }
@@ -93,6 +81,33 @@ export async function tagLibraryArtists(
   }
 }
 
-function cacheKey(spotifyArtistId: string): string {
+export function cacheKey(spotifyArtistId: string): string {
   return `musicbrainz:artist:${spotifyArtistId}`;
+}
+
+/** Builds the cache row for one artist; no match is recorded as not found. */
+export function artistLookup(
+  artist: { id: string; name: string },
+  match: MusicBrainzArtist | undefined,
+  fetchedAt: number,
+): LastfmLookup {
+  const tags = match?.tags ?? [];
+  return {
+    key: cacheKey(artist.id),
+    level: "artist",
+    artist: artist.name,
+    title: null,
+    tags: tags.map((tag) => ({
+      ...tag,
+      normalized: normalizeTag(tag.name),
+      url: `https://musicbrainz.org/tag/${encodeURIComponent(tag.name)}`,
+    })),
+    sourceUrl: match
+      ? `${ARTIST_URL}${match.ids[0]}`
+      : "https://musicbrainz.org",
+    fetchedAt,
+    expiresAt: fetchedAt + (tags.length ? POSITIVE_TTL : EMPTY_TTL),
+    notFound: !match,
+    allowStale: true,
+  };
 }

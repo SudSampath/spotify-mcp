@@ -2,7 +2,7 @@
 
 Personal Spotify MCP server for Claude Code and Codex, running locally over stdio.
 The server has nineteen tools for playback, catalog search and resolution, a local
-Liked Songs cache, and optional Last.fm enrichment and discovery. It uses the
+Liked Songs cache, and style tags and discovery from MusicBrainz and ListenBrainz. It uses the
 Spotify Web API with PKCE login and automatic token refresh. It starts without
 credentials; Spotify requests return login instructions until you connect your
 account. Playlist changes require an explicit preview and approval.
@@ -310,44 +310,33 @@ then tracks, at up to two requests per second, and accepts `--scope artist|track
 (7 when empty) unless provider cache headers say otherwise, and stored data stays
 under the 100 MB limit in the [Last.fm API terms](https://www.last.fm/api/tos).
 
-## Last.fm discovery
+## Track discovery
 
-`discover_tracks({tags?, seeds?, limit?, tag_level?, request_budget?, resolve_limit?})`
-finds suggestions from community tags and/or example tracks. Supply one to five
-tags or artist/title seeds (up to five of each). The result limit defaults to 20,
-maximum 50. For example:
+`discover_tracks({tags?, seeds?, limit?, tag_level?})` finds Liked Songs that fit up to
+five tags and up to five example tracks. Supply at least one of either. The limit
+defaults to 20, maximum 50. For example:
 
 ```json
-{"tags":["uptempo"],"tag_level":"track","limit":10}
+{"tags":["jazz-funk"],"limit":10}
 {"seeds":[{"artist":"Herbie Hancock","title":"Chameleon"}],"limit":10}
 ```
 
-Matching cached Liked Songs come first. Last.fm tag charts and similar-track lists
-fill remaining places; new catalog identities pass through the Spotify resolver.
-Candidates and final Spotify URIs are deduplicated. Each result identifies library
-or catalog membership, identity verification, supporting labels or raw similarity
-scores, source links, and retrieval/expiry times. Unresolved candidates are returned
-separately without actionable Spotify URIs.
+- **Tags** filter the cached library with no network request. Several tags must all match.
+- **Examples** rank library artists by two signals: how closely their MusicBrainz tags
+  match the example's artist, and how often listeners play them together according to
+  [ListenBrainz](https://listenbrainz.org). Both are matched by MusicBrainz ID. An
+  example artist outside the library is found through Spotify search by exact name.
+- With both, every result must match the tags. Results are capped per artist, and
+  leave out the examples themselves and repeat releases of the same song.
 
-Multiple tags require evidence for every tag. Seed similarity alone cannot prove
-a requested tag. `tag_level` controls cached evidence (`any` by default, or
-`track`/`artist`); tag-chart associations are track evidence. Unknown labels do not match. Permitted stale library labels remain usable with
-explicit stale evidence; expired provider-restricted labels do not match. Similarity and tags describe community associations, not
-measured BPM or beats. Sparse coverage can yield fewer results than requested;
-responses include coverage, request counts, and warnings.
+Results come only from the library. When there are too few, the response lists similar
+artists that aren't in the library and asks the agent to suggest songs and verify them with
+`resolve_tracks`. Matches describe an artist's usual style, so an individual track may
+differ, and nothing measures tempo or BPM.
 
-Discovery defaults to ten Last.fm HTTP attempts (maximum twenty, retries included)
-and twenty catalog candidate verifications (maximum fifty). Each source reads at
-most fifty candidates. Verification uses at most two search queries per candidate,
-with the Spotify client's bounded rate-limit retries. Library identities are
-checked locally before spending catalog requests. There is no automatic
-whole-library enrichment pass.
-
-Source lists are cached for 24 hours, or 6 hours when empty/not found. Shorter
-provider expiry and no-store rules apply. Repeating a source lookup avoids Last.fm
-HTTP; catalog identities are verified again. Missing keys or provider failures
-retain supported local matches with a warning. Spotify-only tools remain usable.
-Discovery returns suggestions and never changes playlists, playback, or accounts.
+The ListenBrainz dataset is an experimental public endpoint and needs no account. If it
+is unavailable, tag matching still works and the response includes a warning. Discovery
+never changes playlists, playback, or accounts.
 
 ## Connect your Spotify account
 
@@ -419,9 +408,8 @@ SQLite data. Use only synthetic fixtures in the repository.
 - [Spotify playlist additions](https://developer.spotify.com/documentation/web-api/reference/add-items-to-playlist)
 
 - [Spotify catalog search](https://developer.spotify.com/documentation/web-api/reference/search)
-- [Last.fm tag charts](https://www.last.fm/api/show/tag.getTopTracks)
-- [Last.fm similar tracks](https://www.last.fm/api/show/track.getSimilar)
 
+- [MusicBrainz API](https://musicbrainz.org/doc/MusicBrainz_API)
 - [Official MCP SDK stdio guide](https://ts.sdk.modelcontextprotocol.io/v2/serving/stdio)
 - [Spotify API calls](https://developer.spotify.com/documentation/web-api/concepts/api-calls)
 - [Spotify rate limits](https://developer.spotify.com/documentation/web-api/concepts/rate-limits)
