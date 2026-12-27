@@ -520,7 +520,10 @@ export class LibraryCache {
       const lookup = this.lookupFromRow(row);
       return lookup.tags.map((tag) => ({
         ...tag,
-        source: "Last.fm" as const,
+        // The lastfm_* tables also hold MusicBrainz lookups, marked by key.
+        source: lookup.key.startsWith("musicbrainz:")
+          ? ("MusicBrainz" as const)
+          : ("Last.fm" as const),
         level: lookup.level,
         source_url: lookup.sourceUrl,
         fetched_at: new Date(lookup.fetchedAt).toISOString(),

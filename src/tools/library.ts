@@ -39,7 +39,7 @@ export function libraryLine(
     .slice(0, 2)
     .map(
       (value) =>
-        `Last.fm ${value.level}${value.stale ? " (stale)" : ""}: ${short(value.name, 20)}`,
+        `${value.source} ${value.level}${value.stale ? " (stale)" : ""}: ${short(value.name, 20)}`,
     )
     .join(", ");
   return `${short(track.artists.map((artist) => artist.name).join(", "), 32)} – ${short(track.title, 48)} – ${track.year ?? "?"} – ${short(genres.slice(0, 2).join(", "), 32) || "-"}${labels ? ` – ${labels}` : ""} – ${track.uri}`;
@@ -93,7 +93,7 @@ export function registerLibraryTools(
     "get_library",
     {
       description:
-        "Read the local Liked Songs cache. Genre (Spotify only), artist, Last.fm tag, release year, and added_after filters combine with AND. tag_level can restrict tag evidence to track or artist; use track evidence for tempo/rhythm hints. Results label Last.fm sources, permitted stale tags, and Spotify URIs. Coverage describes the whole library, including empty and missing lookups. No network request is made. Use filters and pages rather than reading the whole library. Next: pass chosen URIs to create_playlist, or use discover_tracks to find more.",
+        "Read the local Liked Songs cache. Genre (Spotify only), artist, community tag, release year, and added_after filters combine with AND. tag_level can restrict tag evidence to track or artist; use track evidence for tempo/rhythm hints. Results label tag sources (MusicBrainz artist tags, or Last.fm), stale tags, and Spotify URIs. Coverage describes the whole library, including empty and missing lookups. No network request is made. Use filters and pages rather than reading the whole library. Next: pass chosen URIs to create_playlist, or use discover_tracks to find more.",
       inputSchema: z.strictObject({
         genre: textFilter,
         tag: textFilter,
@@ -126,7 +126,10 @@ export function registerLibraryTools(
           last_synced_at: data.last_synced_at,
           genre_coverage: data.genre_coverage,
           tag_coverage: data.tag_coverage,
-          tag_source: { name: "Last.fm", url: "https://www.last.fm" },
+          tag_sources: [
+            { name: "MusicBrainz", url: "https://musicbrainz.org" },
+            { name: "Last.fm", url: "https://www.last.fm" },
+          ],
         };
         const lines = data.tracks.map((track) =>
           libraryLine(track, input.genre, input.tag),

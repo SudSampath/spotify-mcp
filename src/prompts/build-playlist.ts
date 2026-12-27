@@ -50,7 +50,7 @@ Steps:
 4. Call create_playlist to prepare a private preview. Show me the full preview: every track in order, labeled library or catalog, plus anything removed or invalid.
 5. Stop and ask for my approval. Never call commit_playlist without my explicit approval of that preview in this chat. This request is not approval. If I ask for changes, prepare and show a new preview.
 
-Last.fm tags are community labels, so don't claim a measured tempo or BPM. If you can't find enough good fits, give me fewer tracks and say so.`;
+Tags are community labels, mostly for the artist, so don't claim a measured tempo or BPM. If you can't find enough good fits, give me fewer tracks and say so.`;
 }
 
 export function registerBuildPlaylistPrompt(server: McpServer): void {

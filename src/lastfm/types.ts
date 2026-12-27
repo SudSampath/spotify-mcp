@@ -43,7 +43,7 @@ export interface LastfmLookup {
 }
 
 export interface TagEvidence extends LastfmTag {
-  source: "Last.fm";
+  source: "Last.fm" | "MusicBrainz";
   level: TagLevel;
   source_url: string;
   fetched_at: string;

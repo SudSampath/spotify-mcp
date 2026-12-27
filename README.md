@@ -222,6 +222,9 @@ Last.fm tags are stored separately and can be queried with the `tag` filter belo
 
 ## Last.fm enrichment
 
+**These tools need a Last.fm API key whose owner has a Pro subscription.** For free
+library tags, use [whole-library tagging](#whole-library-tagging) instead.
+
 Community tag metadata is provided by [Last.fm](https://www.last.fm), with catalogue
 and tag links included in lookup results. Tags are qualitative evidence: they do
 not provide measured BPM, beat grids, or audio-derived energy. Artist tags describe
@@ -274,56 +277,38 @@ links. Missing keys or outages leave Spotify tools and cached-library reads usab
 
 ## Whole-library tagging
 
-Run this finite job in a terminal outside chat:
+Since 2026-12-01 Last.fm requires a paid Pro subscription to read its data
+([announcement](https://support.last.fm/t/api-keys-will-require-pro-from-1st-december/121030)),
+so library tags come from [MusicBrainz](https://musicbrainz.org), which is free for
+non-commercial use and needs no key. After a completed `sync_library`, run this in a
+terminal outside chat:
 
 ```sh
 pnpm enrich:all
 pnpm enrich:all --status
 ```
 
-The job tags every distinct library artist first, then every cached track using
-its primary artist/title. It requires a completed `sync_library` and the locally
-configured Last.fm key. Progress is printed as JSON lines containing counts, not
-track names or API keys. `--status` reads local coverage without credentials or
-HTTP. Artist and track lookup coverage includes confirmed empty results; tag
-coverage counts only actual labels. Both describe the whole library.
+The job looks up each library artist by Spotify link, so identity is exact rather than
+guessed from a name, and saves the artist's community tags. Artists without a link
+are recorded as not found. Tags describe the artist, not a particular track, and never
+measure tempo or BPM. Only tags with positive votes are kept.
 
-Every successful or confirmed empty lookup is saved immediately. Ctrl-C/SIGTERM
-stops safely; rerun the same command to resume. Fresh completed lookups cost zero
-HTTP requests, and a rerun after syncing new songs only fetches new/due identities.
-The CLI runs at most two requests per second, with the existing serialized client,
-HTTP/API error handling and bounded rate-limit retries. Persistent provider errors
-stop the job with its checkpoints intact. Sync/enrichment writers are serialized
-while a job runs; cached reads remain available. There is no recurring service or
-automatic whole-library pass during an MCP tool call.
+Artists are processed in batches of 100, and each finished batch is saved. Ctrl-C
+stops safely; rerun to resume. MusicBrainz allows one request per second on average
+and often answers 503 when busy, so the job paces itself and retries with backoff.
+Tags refresh after 90 days, and empty or not-found results after 30. Expired tags stay
+searchable and are marked `(stale)`. `--status` reads local coverage without network
+access, and `--data-dir PATH` selects another private data directory.
 
-Optional controls:
+MusicBrainz asks clients to identify themselves, so the User-Agent header includes
+this repository's URL. If you run a fork, set `MUSICBRAINZ_CONTACT` to your own URL or
+email.
 
-```sh
-pnpm enrich:all --scope artist
-pnpm enrich:all --scope track
-pnpm enrich:all --max-requests 20
-```
-
-The request budget counts actual HTTP attempts, including retries. A bounded run
-reports `budget_exhausted`; a completed warm run reports zero requests. An
-`incomplete` result means provider restrictions prevented retaining some lookups.
-`--data-dir PATH` selects an alternate private config/cache directory.
-
-Our tag refresh defaults are 30 days for positive data and 7 days for empty data.
-Shorter provider lifetimes override these defaults; no-store/no-cache responses
-are not retained and remove any older snapshot for that identity. Stale labels
-remain searchable only when the saved provider policy allows it. Legacy entries
-without recorded policy are refreshed before stale reuse is enabled. Refreshing
-an empty result removes previous positive matches. Discovery candidate lists keep
-their separate 24-hour/6-hour expiry and are never served stale.
-
-The [Last.fm API terms](https://www.last.fm/api/tos), checked on 2026-11-19,
-require respecting response cache headers and limit retained Last.fm data to
-100 MB. The implementation uses a conservative 90 MB payload budget across tag
-and discovery caches, rejects writes beyond it, and reports stored bytes. The
-terms do not specify a fixed numeric request rate; the CLI's pacing is a local
-conservative choice, and provider rate-limit responses remain authoritative.
+`pnpm enrich:lastfm` keeps the earlier Last.fm job for keys with Pro. It tags artists,
+then tracks, at up to two requests per second, and accepts `--scope artist|track`,
+`--max-requests N`, `--status`, and `--data-dir PATH`. Its tags refresh after 30 days
+(7 when empty) unless provider cache headers say otherwise, and stored data stays
+under the 100 MB limit in the [Last.fm API terms](https://www.last.fm/api/tos).
 
 ## Last.fm discovery
 
