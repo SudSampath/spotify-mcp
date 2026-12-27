@@ -150,6 +150,29 @@ with respect to Spotify. Only `commit_playlist` changes playlists. No deletion,
 removal, or reordering tools are provided. Test coverage includes the complete
 sync → resolve → preview → commit flow using synthetic data and mocked HTTP.
 
+## Agent guidance
+
+The server sends short instructions when a client connects: check the library cache
+and tag coverage, filter by tag or run `discover_tracks`, verify suggestions with
+`resolve_tracks`, preview with `create_playlist`, and call `commit_playlist` only
+after explicit approval. They also say that Last.fm tags are not measured BPM and
+that the library should be filtered and paged, never read whole.
+
+The `build_playlist` prompt starts the same flow from arguments:
+
+| Argument         | Meaning                                                                                                            |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `description`    | Required. The vibe or genre.                                                                                       |
+| `example_tracks` | Optional. `Artist – Title` entries separated by semicolons.                                                        |
+| `length`         | Optional. Defaults to 25 tracks.                                                                                   |
+| `source`         | Optional. `library-first` (default) fills from Liked Songs, then the catalog. `catalog-allowed` mixes both freely. |
+
+Claude Code lists MCP prompts as slash commands. Codex reads server instructions but
+does not surface MCP prompts (checked 2026-12-26,
+[openai/codex#5059](https://github.com/openai/codex/issues/5059)), so the
+instructions describe the whole flow on their own, with the essentials in the first
+512 characters.
+
 ## Liked Songs cache
 
 | Tool                                                                                     | Behavior                                                                                                                                                                  |

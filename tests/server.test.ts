@@ -23,6 +23,21 @@ it("Given the built server without credentials, when a stdio client connects, th
     });
     expect(client.getServerCapabilities()).toHaveProperty("tools");
     await expect(client.ping()).resolves.toEqual({});
+    const instructions = client.getInstructions() ?? "";
+    expect(instructions.split(/\s+/).length).toBeLessThan(300);
+    const lead = instructions.slice(0, 512);
+    const steps = [
+      "get_library",
+      "discover_tracks",
+      "resolve_tracks",
+      "create_playlist",
+      "commit_playlist",
+    ].map((name) => lead.indexOf(name));
+    expect(steps).not.toContain(-1);
+    expect(steps).toEqual([...steps].sort((a, b) => a - b));
+    expect(lead).toContain("only after the user explicitly approves");
+    expect(lead).toContain("Never dump the whole library");
+    expect(lead).toContain("not measured tempo or BPM");
     const listing = await client.listTools();
     expect(listing.tools.map((tool) => tool.name).sort()).toEqual([
       "add_to_playlist",

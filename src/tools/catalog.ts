@@ -48,7 +48,7 @@ export function registerCatalogTools(
     "resolve_tracks",
     {
       description:
-        "Verify up to fifty artist/title suggestions against Spotify. Uses conservative normalized identity matching; different or uncertain versions remain unresolved. Both result groups preserve input order and include original indexes. Only matched entries expose verified Spotify URIs.",
+        "Verify up to fifty artist/title suggestions against Spotify. Uses conservative normalized identity matching; different or uncertain versions remain unresolved. Both result groups preserve input order and include original indexes. Only matched entries expose verified Spotify URIs. Next: preview matched URIs with create_playlist.",
       inputSchema: z.strictObject({
         tracks: z.array(trackInputSchema).min(1).max(50),
       }),

@@ -1,6 +1,8 @@
 import { McpServer } from "@modelcontextprotocol/server";
+import { SERVER_INSTRUCTIONS } from "./instructions.js";
 import { LastfmClient } from "./lastfm/client.js";
 import type { LibraryCache } from "./library/cache.js";
+import { registerBuildPlaylistPrompt } from "./prompts/build-playlist.js";
 import type { SpotifyClient } from "./spotify/client.js";
 import { createSpotifyClient } from "./spotify/session.js";
 import { registerCatalogTools } from "./tools/catalog.js";
@@ -17,7 +19,10 @@ export function createServer(
 ): McpServer {
   const server = new McpServer(
     { name: "spotify-mcp", version: "0.1.0" },
-    { capabilities: { tools: {} } },
+    {
+      capabilities: { tools: {}, prompts: {} },
+      instructions: SERVER_INSTRUCTIONS,
+    },
   );
   registerPlaybackTools(server, client);
   registerPlaylistTools(server, client, openLibraryCache);
@@ -26,5 +31,6 @@ export function createServer(
   const lastfm = lastfmClient ?? new LastfmClient();
   registerLastfmTools(server, openLibraryCache, lastfm);
   registerDiscoveryTools(server, client, openLibraryCache, lastfm);
+  registerBuildPlaylistPrompt(server);
   return server;
 }

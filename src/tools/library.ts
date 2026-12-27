@@ -93,7 +93,7 @@ export function registerLibraryTools(
     "get_library",
     {
       description:
-        "Read the local Liked Songs cache. Genre (Spotify only), artist, Last.fm tag, release year, and added_after filters combine with AND. tag_level can restrict tag evidence to track or artist; use track evidence for tempo/rhythm hints. Results label Last.fm sources, permitted stale tags, and Spotify URIs. Coverage describes the whole library, including empty and missing lookups. No network request is made.",
+        "Read the local Liked Songs cache. Genre (Spotify only), artist, Last.fm tag, release year, and added_after filters combine with AND. tag_level can restrict tag evidence to track or artist; use track evidence for tempo/rhythm hints. Results label Last.fm sources, permitted stale tags, and Spotify URIs. Coverage describes the whole library, including empty and missing lookups. No network request is made. Use filters and pages rather than reading the whole library. Next: pass chosen URIs to create_playlist, or use discover_tracks to find more.",
       inputSchema: z.strictObject({
         genre: textFilter,
         tag: textFilter,

@@ -23,7 +23,7 @@ export function registerDiscoveryTools(
     "discover_tracks",
     {
       description:
-        "Find tracks from Last.fm tags and/or example artist/title seeds. Supported cached library matches precede catalog additions; catalog identities are verified against Spotify. Multiple tags require evidence for every tag. Unknown or ambiguous matches stay unresolved. tag_level controls cached library evidence; use track for tempo/rhythm hints. Tags and similarity are qualitative, not measured audio features. Returns suggestions only; never changes playlists or accounts.",
+        "Find tracks from Last.fm tags and/or example artist/title seeds. Supported cached library matches precede catalog additions; catalog identities are verified against Spotify. Multiple tags require evidence for every tag. Unknown or ambiguous matches stay unresolved. tag_level controls cached library evidence; use track for tempo/rhythm hints. Tags and similarity are qualitative, not measured audio features. Returns suggestions only; never changes playlists or accounts. Next: preview chosen URIs with create_playlist.",
       inputSchema: z
         .strictObject({
           tags: z.array(z.string().trim().min(1).max(200)).max(5).default([]),
